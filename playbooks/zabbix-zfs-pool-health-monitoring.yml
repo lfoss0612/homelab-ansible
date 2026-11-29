@@ -1,0 +1,510 @@
+---
+# Alert when any ZFS pool on a monitored host is in any state other than ONLINE.
+#
+# homelab-vault TODO.md: Incident follow-ups > Hardening > "Zabbix triggers:
+# zpool health != ONLINE", and Network > "Further alerting candidates" >
+# "ZFS pool health/capacity". Promoted by the 2026-11-27 power loss: PBS's
+# `backup10tb` mirror sat SUSPENDED for two days and nothing alerted.
+#
+# Mechanism: fully native agent keys, no UserParameter and no host-side change.
+# OpenZFS publishes each imported pool's state as a one-word file,
+# /proc/spl/kstat/zfs/<pool>/state (ONLINE, DEGRADED, FAULTED, SUSPENDED, ...).
+#   - Reading it never touches the pool, so it cannot hang the agent the way
+#     `zpool status` can on a SUSPENDED pool.
+#   - It is world-readable, so the agent needs no sudo.
+#   - The upstream "ZFS on Linux by Zabbix agent" template reads the same file.
+#
+# Objects, per host in the [zfs_monitored] inventory group (looked up by host
+# name, never hardcoded ids):
+#   discovery rule  vfs.dir.get[/proc/spl/kstat/zfs,,,dir,,0]  one row per
+#                   imported pool, {#POOL} = directory name, every 10m
+#   item proto      vfs.file.contents[/proc/spl/kstat/zfs/{#POOL}/state]  1m
+#   trigger proto   "ZFS pool {#POOL} on <host> is not ONLINE"       (High)
+#                   anything but ONLINE fires, including DEGRADED and SUSPENDED
+#   trigger proto   "ZFS pool {#POOL} state not collected on <host>" (Average)
+#                   nodata 30m: catches a pool that vanished (exported, USB
+#                   enclosure gone) until LLD removes it after 7 days
+#
+# Notifications are deliberately NOT part of this play: media types, actions
+# and users are left alone (all media types were disabled as of 2026-11-29),
+# so these are dashboard-only, like zabbix-unbound-dns-monitoring.yml.
+#
+# Same conventions as every other *-zabbix-*.yml play here: get-then-create
+# (the token is refused delete, so a bad run is fixed forward), and
+# no_log: true on every API call (2026-09-27 token leak, see
+# host_vars/zabbix.home.lan.yml).
+#
+# The first play is read-only: it prints each host's pools and their current
+# state straight from /proc so the run shows what the trigger will see.
+#
+# Fire test (optional, temporary): -e zfs_fire_test=true also creates, on
+# pbs.home.lan, an item reading /proc/sys/kernel/ostype ("Linux", never
+# "ONLINE") plus a trigger with the same expression, both named
+# "TEMP ZFS fire test - delete me". Within ~2 min the trigger should be in
+# PROBLEM. Then -e zfs_fire_test_disable=true disables that item. Deleting it
+# is a manual UI step.
+#
+# Usage:
+#   ansible-playbook playbooks/zabbix-zfs-pool-health-monitoring.yml --check --diff
+#   ansible-playbook playbooks/zabbix-zfs-pool-health-monitoring.yml
+
+- name: Show current ZFS pool states (read-only)
+  hosts: zfs_monitored
+  gather_facts: false
+  become: false
+
+  tasks:
+    - name: Read /proc/spl/kstat/zfs/*/state
+      ansible.builtin.shell: |
+        set -eu
+        found=0
+        for f in /proc/spl/kstat/zfs/*/state; do
+          [ -f "$f" ] || continue
+          found=1
+          p="${f%/state}"
+          printf '%s=%s\n' "${p##*/}" "$(cat "$f")"
+        done
+        [ "$found" = 1 ] || echo "(no imported pools)"
+      args:
+        executable: /bin/bash
+      register: zfs_states
+      check_mode: false
+      changed_when: false
+
+    - name: Report pool states
+      ansible.builtin.debug:
+        msg: "{{ zfs_states.stdout_lines }}"
+
+- name: Alert on ZFS pool health in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    # Vaulted in host_vars/zabbix.home.lan.yml, read via hostvars (see
+    # that file for why this isn't a plain group_vars/vars_files include).
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    # Single source of truth: the inventory group, not a list repeated here.
+    zfs_target_hosts: "{{ groups['zfs_monitored'] | default([]) }}"
+
+    zfs_lld_key: "vfs.dir.get[/proc/spl/kstat/zfs,,,dir,,0]"
+    # Zabbix's LLD macro {#POOL} starts with "{#", which Jinja reads as a
+    # comment opener. Every string that carries it is therefore !unsafe (never
+    # templated) and is only ever inserted whole or through replace(); never
+    # write {#POOL} in a plain string or in a task argument.
+    zfs_pool_macro: !unsafe "{#POOL}"
+    zfs_state_key: !unsafe "vfs.file.contents[/proc/spl/kstat/zfs/{#POOL}/state]"
+    zfs_proto_name: !unsafe "ZFS pool {#POOL}: state"
+    zfs_proto_description: !unsafe >-
+      Contents of /proc/spl/kstat/zfs/{#POOL}/state: ONLINE when healthy;
+      DEGRADED, FAULTED, OFFLINE, UNAVAIL, REMOVED or SUSPENDED otherwise.
+      Reading it never blocks on the pool.
+    zfs_trigger_search: !unsafe "ZFS pool {#POOL}"
+
+    # @HOST@ is replaced per host at create time.
+    zfs_trigger_defs:
+      - description: !unsafe "ZFS pool {#POOL} on @HOST@ is not ONLINE"
+        # PCRE $ also matches before a trailing newline. Self-clears on the
+        # first ONLINE poll after recovery.
+        expression: !unsafe 'find(/@HOST@/vfs.file.contents[/proc/spl/kstat/zfs/{#POOL}/state],,"regexp","^ONLINE$")=0'
+        priority: 4        # High: a SUSPENDED pool stops all writes
+        manual_close: 0
+        comments: >-
+          The pool's state is {ITEM.LASTVALUE1}. Run `zpool status -v` on the
+          host. SUSPENDED usually means its disks disappeared (USB enclosure,
+          power): see homelab-vault Storage/zfs-pools.md and the 2026-11-27
+          PBS incident.
+      - description: !unsafe "ZFS pool {#POOL} state not collected on @HOST@"
+        expression: !unsafe "nodata(/@HOST@/vfs.file.contents[/proc/spl/kstat/zfs/{#POOL}/state],30m)=1"
+        priority: 3        # Average
+        manual_close: 1
+        comments: >-
+          No pool state for 30 minutes. Either the agent is down, or the pool
+          is no longer imported (its /proc entry is gone): check `zpool list`
+          and `zpool import` on the host.
+
+    zfs_fire_test: false
+    zfs_fire_test_disable: false
+    fire_test_host: "pbs.home.lan"
+    fire_test_name: "TEMP ZFS fire test - delete me"
+    fire_test_key: "vfs.file.contents[/proc/sys/kernel/ostype]"
+
+  tasks:
+    - name: Assert the inventory group exists
+      ansible.builtin.assert:
+        that: zfs_target_hosts | length > 0
+        fail_msg: "[zfs_monitored] is empty or missing from the inventory."
+
+    - name: Look up the Zabbix hosts and their agent interfaces
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter: {host: "{{ zfs_target_hosts }}"}
+            selectInterfaces: ["interfaceid", "type", "main"]
+          id: 1
+      register: host_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        host_lookup.json.error is defined
+        or (host_lookup.json.result | default([]) | length) != (zfs_target_hosts | length)
+
+    - name: Build the host table
+      ansible.builtin.set_fact:
+        zfs_hosts: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in host_lookup.json.result -%}
+          {%- set ifs = h.interfaces | selectattr('type', 'eq', '1') | selectattr('main', 'eq', '1')
+                        | map(attribute='interfaceid') | list -%}
+          {%- set ns.l = ns.l + [{'host': h.host, 'hostid': h.hostid,
+                                  'interfaceid': ifs | first | default('')}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Assert every host has a main agent interface
+      ansible.builtin.assert:
+        that: zfs_hosts | selectattr('interfaceid', 'eq', '') | list | length == 0
+        fail_msg: "No main agent interface on: {{ zfs_hosts | selectattr('interfaceid', 'eq', '') | map(attribute='host') | list }}"
+
+    # ---- discovery rules -------------------------------------------------
+    - name: Look for existing ZFS discovery rules
+      ansible.builtin.uri: &lld_get
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: discoveryrule.get
+          params:
+            output: ["itemid", "hostid", "key_"]
+            hostids: "{{ zfs_hosts | map(attribute='hostid') | list }}"
+            filter: {key_: ["{{ zfs_lld_key }}"]}
+          id: 1
+      register: lld_lookup
+      check_mode: false
+      no_log: true
+      failed_when: lld_lookup.json.error is defined
+
+    - name: Create the ZFS discovery rule where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: discoveryrule.create
+          params:
+            hostid: "{{ item.hostid }}"
+            interfaceid: "{{ item.interfaceid }}"
+            name: "ZFS pool discovery"
+            key_: "{{ zfs_lld_key }}"
+            type: 0            # Zabbix agent (passive)
+            delay: "10m"
+            lifetime_type: 0   # delete lost resources after...
+            lifetime: "7d"
+            lld_macro_paths:
+              - {lld_macro: "{{ zfs_pool_macro }}", path: "$.basename"}
+            description: >-
+              One row per imported ZFS pool: the directories under
+              /proc/spl/kstat/zfs. Created by homelab-ansible
+              playbooks/zabbix-zfs-pool-health-monitoring.yml.
+          id: 1
+      loop: "{{ zfs_hosts }}"
+      loop_control: {label: "{{ item.host }}"}
+      register: lld_create
+      when: item.hostid not in (lld_lookup.json.result | map(attribute='hostid') | list)
+      no_log: true
+      changed_when: lld_create.json is defined and lld_create.json.result is defined
+      failed_when: lld_create.json is defined and lld_create.json.error is defined
+
+    - name: Re-read the discovery rules (for their ids)
+      ansible.builtin.uri: *lld_get
+      register: lld_lookup2
+      check_mode: false
+      no_log: true
+      failed_when: lld_lookup2.json.error is defined
+
+    - name: Attach the rule id to each host
+      ansible.builtin.set_fact:
+        zfs_rules: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in zfs_hosts -%}
+          {%- set r = lld_lookup2.json.result | selectattr('hostid', 'eq', h.hostid)
+                      | map(attribute='itemid') | list -%}
+          {%- if r -%}{%- set ns.l = ns.l + [h | combine({'ruleid': r | first})] -%}{%- endif -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    # ---- item prototypes ---------------------------------------------------
+    - name: Look for existing pool-state item prototypes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: itemprototype.get
+          params:
+            output: ["itemid", "hostid", "key_"]
+            discoveryids: "{{ zfs_rules | map(attribute='ruleid') | list }}"
+            filter: {key_: ["{{ zfs_state_key }}"]}
+          id: 1
+      register: proto_lookup
+      check_mode: false
+      no_log: true
+      when: zfs_rules | length > 0
+      failed_when: proto_lookup.json is defined and proto_lookup.json.error is defined
+
+    - name: Create the pool-state item prototype where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: itemprototype.create
+          params:
+            ruleid: "{{ item.ruleid }}"
+            hostid: "{{ item.hostid }}"
+            interfaceid: "{{ item.interfaceid }}"
+            name: "{{ zfs_proto_name }}"
+            key_: "{{ zfs_state_key }}"
+            type: 0            # Zabbix agent (passive)
+            value_type: 1      # character
+            delay: "1m"
+            history: "90d"
+            description: "{{ zfs_proto_description }}"
+            tags:
+              - {tag: "component", value: "zfs"}
+              - {tag: "pool", value: "{{ zfs_pool_macro }}"}
+          id: 1
+      loop: "{{ zfs_rules }}"
+      loop_control: {label: "{{ item.host }}"}
+      register: proto_create
+      when: item.hostid not in (proto_lookup.json.result | default([]) | map(attribute='hostid') | list)
+      no_log: true
+      changed_when: proto_create.json is defined and proto_create.json.result is defined
+      failed_when: proto_create.json is defined and proto_create.json.error is defined
+
+    # ---- trigger prototypes ------------------------------------------------
+    - name: Look for existing ZFS trigger prototypes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.get
+          params:
+            output: ["triggerid", "description"]
+            discoveryids: "{{ zfs_rules | map(attribute='ruleid') | list }}"
+            search: {description: "{{ zfs_trigger_search }}"}
+          id: 1
+      register: tproto_lookup
+      check_mode: false
+      no_log: true
+      when: zfs_rules | length > 0
+      failed_when: tproto_lookup.json is defined and tproto_lookup.json.error is defined
+
+    - name: Create the ZFS trigger prototypes where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.create
+          params:
+            description: "{{ item.1.description | replace('@HOST@', item.0.host) }}"
+            expression: "{{ item.1.expression | replace('@HOST@', item.0.host) }}"
+            priority: "{{ item.1.priority }}"
+            manual_close: "{{ item.1.manual_close }}"
+            comments: "{{ item.1.comments }}"
+            tags:
+              - {tag: "component", value: "zfs"}
+              - {tag: "pool", value: "{{ zfs_pool_macro }}"}
+          id: 1
+      loop: "{{ zfs_rules | product(zfs_trigger_defs) | list }}"
+      loop_control:
+        label: "{{ item.0.host }}: {{ item.1.description | replace('@HOST@', item.0.host) }}"
+      when: >-
+        (item.1.description | replace('@HOST@', item.0.host))
+        not in (tproto_lookup.json.result | default([]) | map(attribute='description') | list)
+      no_log: true
+      register: tproto_create
+      changed_when: tproto_create.json is defined and tproto_create.json.result is defined
+      failed_when: tproto_create.json is defined and tproto_create.json.error is defined
+
+    # ---- optional fire test -------------------------------------------------
+    - name: Fire test, look for the TEMP item
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.get
+          params:
+            output: ["itemid", "key_", "status"]
+            hostids: ["{{ (zfs_hosts | selectattr('host', 'eq', fire_test_host) | first).hostid }}"]
+            filter: {key_: ["{{ fire_test_key }}"]}
+          id: 1
+      register: fire_lookup
+      check_mode: false
+      no_log: true
+      when: zfs_fire_test | bool or zfs_fire_test_disable | bool
+      failed_when: fire_lookup.json is defined and fire_lookup.json.error is defined
+
+    - name: Fire test, create the TEMP item
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.create
+          params:
+            hostid: "{{ fire_host.hostid }}"
+            interfaceid: "{{ fire_host.interfaceid }}"
+            name: "{{ fire_test_name }}"
+            key_: "{{ fire_test_key }}"
+            type: 0
+            value_type: 1
+            delay: "1m"
+            history: "7d"
+            description: >-
+              Temporary: reads a file that never says ONLINE to prove the ZFS
+              trigger expression fires. Delete in the UI once verified.
+            tags:
+              - {tag: "component", value: "zfs"}
+              - {tag: "temp", value: "fire-test"}
+          id: 1
+      vars:
+        fire_host: "{{ zfs_hosts | selectattr('host', 'eq', fire_test_host) | first }}"
+      register: fire_item_create
+      when:
+        - zfs_fire_test | bool
+        - fire_lookup.json.result | default([]) | length == 0
+      no_log: true
+      changed_when: fire_item_create.json is defined and fire_item_create.json.result is defined
+      failed_when: fire_item_create.json is defined and fire_item_create.json.error is defined
+
+    - name: Fire test, look for the TEMP trigger
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.get
+          params:
+            output: ["triggerid", "description"]
+            filter: {description: ["{{ fire_test_name }}"]}
+          id: 1
+      register: fire_trigger_lookup
+      check_mode: false
+      no_log: true
+      when: zfs_fire_test | bool
+      failed_when: fire_trigger_lookup.json is defined and fire_trigger_lookup.json.error is defined
+
+    - name: Fire test, create the TEMP trigger
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params:
+            description: "{{ fire_test_name }}"
+            expression: >-
+              find(/{{ fire_test_host }}/{{ fire_test_key }},,"regexp","^ONLINE$")=0
+            priority: 1        # Information, temporary test object
+            manual_close: 1
+            tags:
+              - {tag: "component", value: "zfs"}
+              - {tag: "temp", value: "fire-test"}
+          id: 1
+      register: fire_trigger_create
+      when:
+        - zfs_fire_test | bool
+        - fire_trigger_lookup.json.result | default([]) | length == 0
+        - not ansible_check_mode
+      no_log: true
+      changed_when: fire_trigger_create.json is defined and fire_trigger_create.json.result is defined
+      failed_when: fire_trigger_create.json is defined and fire_trigger_create.json.error is defined
+
+    - name: Fire test, disable the TEMP item
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.update
+          params:
+            itemid: "{{ item.itemid }}"
+            status: 1
+          id: 1
+      loop: "{{ fire_lookup.json.result | default([]) | selectattr('status', 'eq', '0') | list }}"
+      loop_control: {label: "{{ item.itemid }}"}
+      register: fire_disable
+      when: zfs_fire_test_disable | bool
+      no_log: true
+      changed_when: fire_disable.json is defined and fire_disable.json.result is defined
+      failed_when: fire_disable.json is defined and fire_disable.json.error is defined
+
+    # ---- run discovery now instead of waiting up to 10 minutes ----------
+    - name: Queue "Execute now" for the discovery rules
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: task.create
+          params: >-
+            {%- set ns = namespace(l=[]) -%}
+            {%- for r in zfs_rules -%}
+            {%- set ns.l = ns.l + [{'type': 6, 'request': {'itemid': r.ruleid}}] -%}
+            {%- endfor -%}
+            {{ ns.l }}
+          id: 1
+      register: lld_now
+      when:
+        - not ansible_check_mode
+        - zfs_rules | length > 0
+      no_log: true
+      changed_when: true
+      failed_when: lld_now.json.error is defined
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "hosts: {{ zfs_hosts | map(attribute='host') | list }}"
+          - "discovery rules already present on: {{ zfs_hosts | selectattr('hostid', 'in', lld_lookup.json.result | map(attribute='hostid') | list) | map(attribute='host') | list }}"
+          - "hosts that had no discovery rule before this run{{ ' (would be created)' if ansible_check_mode else '' }}: {{ zfs_hosts | rejectattr('hostid', 'in', lld_lookup.json.result | map(attribute='hostid') | list) | map(attribute='host') | list }}"
+          - "item prototypes created: {{ proto_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | map(attribute='item.host') | list }}"
+          - "trigger prototypes created: {{ tproto_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | length }}"
+          - "fire-test item created: {{ fire_item_create.changed | default(false) }}, trigger created: {{ fire_trigger_create.changed | default(false) }}, item disabled: {{ fire_disable.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | list | length > 0 }}"
