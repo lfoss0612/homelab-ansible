@@ -1,0 +1,13 @@
+[Unit]
+Description=Set up vpn-vlan network namespace for ens19
+After=network-online.target
+Wants=network-online.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/setup-vpn-netns.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

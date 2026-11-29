@@ -1,0 +1,182 @@
+---
+# Manage the desktop's NordVPN network namespace ("vpn-vlan").
+#
+# What it is: desktop has a second NIC, ens19, on VLAN 60 (OPNsense opt12
+# "NordVPN", 10.20.0.0/24). OPNsense routes everything from that VLAN through
+# the NordVPN OpenVPN client and fails closed when the tunnel is down. On the
+# desktop, ens19 lives in its own network namespace, so only apps started
+# through the two launchers (VPN Chrome, VPN Deluge) use it. The main
+# namespace (ens18, 10.10.5.198) is untouched.
+#
+# Captures files made by hand on desktop on 2026-06-22 so they survive a
+# rebuild, per the repo's one rule. The launchers and the unit are copied
+# verbatim. Two things changed on purpose when this was captured (2026-11-29):
+#   - address 10.20.0.198 -> 10.20.0.10, out of the OPNsense DHCP pool
+#     (10.20.0.100-200);
+#   - namespace DNS 10.20.0.1 (local Unbound) -> NordVPN's resolvers, so DNS
+#     also goes through the tunnel;
+# and setup-vpn-netns.sh is now idempotent: it used to exit as soon as the
+# namespace existed, so a restart could never change the address. It now
+# reconciles the address and default route on every run.
+#
+# Applying a change re-runs vpn-netns.service, which reconfigures ens19 in
+# place. That breaks the connections of anything running in the namespace,
+# so the play refuses to apply while any process is in it (close VPN Chrome
+# and VPN Deluge first).
+#
+# Explicit invocation only, NOT wired into the weekly convergence timer, so an
+# unreachable desktop is a real failure here (same reasoning as
+# claude-remote-control.yml). If it ever joins the timer, it must take the
+# strict/ignore_unreachable split every fleet play uses.
+#
+#   scripts/run-working-tree.sh playbooks/desktop-vpn-netns.yml            # dry run
+#   scripts/run-working-tree.sh --apply playbooks/desktop-vpn-netns.yml
+
+- name: Manage the desktop VPN network namespace
+  hosts: desktop.home.lan
+  become: true
+  gather_facts: false
+
+  vars:
+    vpn_netns_name: vpn-vlan
+    vpn_netns_iface: ens19
+    vpn_netns_vlan: 60
+    vpn_netns_address: 10.20.0.10/24
+    vpn_netns_gateway: 10.20.0.1
+    vpn_netns_dns:
+      - 103.86.96.100
+      - 103.86.99.100
+
+  handlers:
+    - name: reload_systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: not ansible_check_mode
+
+  tasks:
+    - name: Setup script
+      ansible.builtin.template:
+        src: templates/desktop-vpn-netns/setup-vpn-netns.sh.j2
+        dest: /usr/local/bin/setup-vpn-netns.sh
+        owner: root
+        group: root
+        mode: "0755"
+        backup: true
+      register: vpn_netns_script
+
+    - name: Systemd unit
+      ansible.builtin.copy:
+        src: files/desktop-vpn-netns/vpn-netns.service
+        dest: /etc/systemd/system/vpn-netns.service
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+      register: vpn_netns_unit
+      notify: reload_systemd
+
+    - name: Enable the unit
+      ansible.builtin.systemd_service:
+        name: vpn-netns.service
+        enabled: true
+
+    - name: Namespace config directory
+      ansible.builtin.file:
+        path: /etc/netns/{{ vpn_netns_name }}
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Namespace DNS
+      ansible.builtin.template:
+        src: templates/desktop-vpn-netns/resolv.conf.j2
+        dest: /etc/netns/{{ vpn_netns_name }}/resolv.conf
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+      register: vpn_netns_resolv
+
+    - name: Launchers
+      ansible.builtin.copy:
+        src: files/desktop-vpn-netns/{{ item }}
+        dest: /usr/local/bin/{{ item }}
+        owner: root
+        group: root
+        mode: "0755"
+        backup: true
+      loop:
+        - chrome-vpn-vlan.sh
+        - deluge-vpn.sh
+
+    - name: Flush handlers so a changed unit is reloaded before it runs
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read the live address in the namespace
+      ansible.builtin.command: ip -n {{ vpn_netns_name }} -4 -o addr show dev {{ vpn_netns_iface }}
+      register: vpn_netns_live_addr
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the live default route in the namespace
+      ansible.builtin.command: ip -n {{ vpn_netns_name }} route show default
+      register: vpn_netns_live_route
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Decide whether the namespace needs reconfiguring
+      ansible.builtin.set_fact:
+        vpn_netns_needs_apply: >-
+          {{ vpn_netns_script is changed
+             or vpn_netns_unit is changed
+             or (vpn_netns_live_addr.stdout_lines | length != 1)
+             or (vpn_netns_address not in vpn_netns_live_addr.stdout)
+             or (('via ' ~ vpn_netns_gateway ~ ' ') not in (vpn_netns_live_route.stdout ~ ' ')) }}
+
+    - name: List processes running in the namespace
+      ansible.builtin.command: ip netns pids {{ vpn_netns_name }}
+      register: vpn_netns_pids
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: vpn_netns_needs_apply | bool
+
+    - name: Refuse to reconfigure while apps are using the namespace
+      ansible.builtin.assert:
+        that:
+          - vpn_netns_pids.stdout | trim | length == 0
+        fail_msg: >-
+          Processes are running in {{ vpn_netns_name }} (pids:
+          {{ vpn_netns_pids.stdout_lines | join(', ') }}). Close VPN Chrome and
+          VPN Deluge, then re-run.
+        quiet: true
+      when: vpn_netns_needs_apply | bool
+
+    - name: Re-run the namespace setup
+      ansible.builtin.systemd_service:
+        name: vpn-netns.service
+        state: restarted
+      when:
+        - vpn_netns_needs_apply | bool
+        - not ansible_check_mode
+
+    - name: Read the result
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -n {{ vpn_netns_name }} -br addr show dev {{ vpn_netns_iface }}
+        ip -n {{ vpn_netns_name }} route show default
+        cat /etc/netns/{{ vpn_netns_name }}/resolv.conf
+        ip route show default
+      args:
+        executable: /bin/bash
+      register: vpn_netns_result
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ vpn_netns_result.stdout_lines }}"
