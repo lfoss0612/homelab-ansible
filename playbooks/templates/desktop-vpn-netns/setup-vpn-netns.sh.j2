@@ -1,0 +1,34 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Source: playbooks/desktop-vpn-netns.yml (homelab-ansible). Edit there, not here.
+#
+# Puts {{ vpn_netns_iface }} (the VLAN {{ vpn_netns_vlan }} NIC) into the network namespace
+# "{{ vpn_netns_name }}" and gives it a static address. Safe to re-run: when the namespace
+# already exists, it reconciles the address and default route instead of exiting.
+# DNS for the namespace is /etc/netns/{{ vpn_netns_name }}/resolv.conf, also managed
+# by the playbook.
+set -e
+
+NS={{ vpn_netns_name }}
+IFACE={{ vpn_netns_iface }}
+ADDR={{ vpn_netns_address }}
+GW={{ vpn_netns_gateway }}
+
+if ! ip netns list | grep -qw "$NS"; then
+    ip netns add "$NS"
+fi
+
+# Move the NIC in if it is still in the main namespace (first boot after creation).
+if ip link show "$IFACE" >/dev/null 2>&1; then
+    ip link set "$IFACE" netns "$NS"
+fi
+
+# Reconcile the address: drop anything that is not the wanted one, then add it.
+for a in $(ip -n "$NS" -4 -o addr show dev "$IFACE" | awk '{print $4}'); do
+    [ "$a" = "$ADDR" ] || ip -n "$NS" addr del "$a" dev "$IFACE"
+done
+ip -n "$NS" -4 -o addr show dev "$IFACE" | grep -qw "$ADDR" || ip -n "$NS" addr add "$ADDR" dev "$IFACE"
+
+ip -n "$NS" link set "$IFACE" up
+ip -n "$NS" link set lo up
+ip -n "$NS" route replace default via "$GW"
