@@ -1,0 +1,339 @@
+---
+# Alert when Unbound on OPNsense stops resolving internal (.home.lan) names.
+#
+# homelab-vault TODO.md, Network > "Further alerting candidates" >
+# "Unbound/DNS down". OPNsense is router *and* resolver for every VLAN, so
+# Unbound dying is silent and total, and the WAN gateway check
+# (zabbix-opnsense-wan-gateway-monitoring.yml) stays green the whole time.
+#
+# Promoted by the 2026-08-26 DNS incident (homelab-vault DONE.md, Network):
+# `openclaw` and `pve` resolved `.home.lan` to nothing for days and nothing
+# noticed; it only surfaced through a weekly Ansible assertion. Both hosts
+# had working external DNS throughout, which is why this check asks for an
+# INTERNAL name (pve.home.lan) and never a public one.
+#
+# Why a direct IP (10.0.5.1) and not a hostname: the check must not depend on
+# the resolver it is checking, and the Zabbix agent's net.dns / net.dns.record
+# keys take the server as an IP anyway. The checks run on the Zabbix server's
+# own agent (zabbix.home.lan), i.e. from outside OPNsense, so they also fire
+# if OPNsense's own agent is wedged.
+#
+# Objects (all on zabbix.home.lan, looked up by host name, never hardcoded ids):
+#   item    net.dns[10.0.5.1,pve.home.lan,A,2,1]         1 = answered, 0 = not
+#   item    net.dns.record[10.0.5.1,pve.home.lan,A,2,1]  the answer itself
+#   trigger "Unbound on OPNsense not resolving internal names"     (High)
+#   trigger "pve.home.lan resolves to the wrong address"          (Average,
+#           depends on the High one, so a dead Unbound doesn't double-alert)
+#
+# Notifications are deliberately NOT part of this play: media types, actions
+# and users are left alone (all media types were disabled as of 2026-11-29).
+#
+# Same conventions as every other *-zabbix-*.yml play here: get-then-create
+# (the token is refused item.delete / trigger.delete, so a bad run is fixed
+# forward), and no_log: true on every API call (2026-09-27 token leak, see
+# host_vars/zabbix.home.lan.yml).
+#
+# Fire test (optional, temporary): -e dns_fire_test=true also creates an item
+# that queries 192.0.2.1 (TEST-NET-1, never answers) plus a trigger with the
+# same expression, both named "TEMP DNS fire test - delete me". After ~4 min
+# the trigger should be in PROBLEM. Then -e dns_fire_test_disable=true
+# disables that item (item.update status=1). Deleting it is a manual UI step.
+#
+# Usage:
+#   ansible-playbook playbooks/zabbix-unbound-dns-monitoring.yml --check --diff
+#   ansible-playbook playbooks/zabbix-unbound-dns-monitoring.yml
+
+- name: Alert on Unbound (OPNsense) internal DNS resolution
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    # Vaulted in host_vars/zabbix.home.lan.yml, read via hostvars (see
+    # that file for why this isn't a plain group_vars/vars_files include).
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    item_host: "zabbix.home.lan"
+    dns_server_ip: "10.0.5.1"
+    dns_probe_name: "pve.home.lan"
+    dns_probe_expected: "10.0.5.4"
+    dns_up_key: "net.dns[{{ dns_server_ip }},{{ dns_probe_name }},A,2,1]"
+    dns_record_key: "net.dns.record[{{ dns_server_ip }},{{ dns_probe_name }},A,2,1]"
+
+    dns_trigger_down: "Unbound on OPNsense not resolving internal names"
+    dns_trigger_wrong: "{{ dns_probe_name }} resolves to the wrong address"
+
+    dns_fire_test: false
+    dns_fire_test_disable: false
+    fire_test_name: "TEMP DNS fire test - delete me"
+    fire_test_key: "net.dns[192.0.2.1,{{ dns_probe_name }},A,2,1]"
+
+    dns_items:
+      - name: "DNS: Unbound on OPNsense ({{ dns_server_ip }}) answers {{ dns_probe_name }}"
+        key_: "{{ dns_up_key }}"
+        value_type: 3      # numeric unsigned (0/1)
+        delay: "1m"
+        history: "31d"
+        trends: "365d"
+        description: >-
+          1 = Unbound on OPNsense ({{ dns_server_ip }}) answered an A query for
+          the internal name {{ dns_probe_name }}, 0 = it didn't. Queried by the
+          Zabbix server's own agent, by IP, so it doesn't depend on the
+          resolver under test.
+      - name: "DNS: {{ dns_probe_name }} A record from OPNsense ({{ dns_server_ip }})"
+        key_: "{{ dns_record_key }}"
+        value_type: 4      # text
+        delay: "5m"
+        history: "31d"
+        trends: "0"
+        description: >-
+          The A record Unbound on OPNsense ({{ dns_server_ip }}) returns for
+          {{ dns_probe_name }}. Expected to contain {{ dns_probe_expected }}.
+    fire_test_items:
+      - name: "{{ fire_test_name }}"
+        key_: "{{ fire_test_key }}"
+        value_type: 3
+        delay: "1m"
+        history: "7d"
+        trends: "0"
+        description: >-
+          Temporary: queries 192.0.2.1 (TEST-NET-1, never answers) to prove
+          the DNS-down trigger fires. Delete in the UI once verified.
+
+  tasks:
+    - name: "{{ item_host }} — resolve the host id and agent interface"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter: {host: ["{{ item_host }}"]}
+            selectInterfaces: ["interfaceid", "type", "main"]
+          id: 1
+      register: host_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        host_lookup.json.error is defined
+        or (host_lookup.json.result | default([]) | length) != 1
+
+    - name: "{{ item_host }} — set the host id and interface id"
+      ansible.builtin.set_fact:
+        item_hostid: "{{ host_lookup.json.result[0].hostid }}"
+        item_interfaceid: >-
+          {{ host_lookup.json.result[0].interfaces
+             | selectattr('type', 'eq', '1') | selectattr('main', 'eq', '1')
+             | map(attribute='interfaceid') | first }}
+        wanted_items: "{{ dns_items + (fire_test_items if dns_fire_test | bool else []) }}"
+
+    - name: "{{ item_host }} — look for existing DNS items"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.get
+          params:
+            output: ["itemid", "key_", "status"]
+            hostids: ["{{ item_hostid }}"]
+            filter: {key_: "{{ (dns_items + fire_test_items) | map(attribute='key_') | list }}"}
+          id: 1
+      register: item_lookup
+      check_mode: false
+      no_log: true
+      failed_when: item_lookup.json.error is defined
+
+    - name: "{{ item_host }} — create missing DNS items"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.create
+          params:
+            hostid: "{{ item_hostid }}"
+            interfaceid: "{{ item_interfaceid }}"
+            name: "{{ item.name }}"
+            key_: "{{ item.key_ }}"
+            type: 0        # Zabbix agent (passive), on the Zabbix server's own agent
+            value_type: "{{ item.value_type }}"
+            delay: "{{ item.delay }}"
+            history: "{{ item.history }}"
+            trends: "{{ item.trends }}"
+            description: "{{ item.description }}"
+            tags:
+              - {tag: "component", value: "dns"}
+          id: 1
+      loop: "{{ wanted_items }}"
+      loop_control: {label: "{{ item.key_ }}"}
+      register: item_create
+      when: item.key_ not in (item_lookup.json.result | default([]) | map(attribute='key_') | list)
+      no_log: true
+      changed_when: item_create.json is defined and item_create.json.result is defined
+      failed_when: item_create.json is defined and item_create.json.error is defined
+
+    - name: "{{ item_host }} — look for existing DNS triggers"
+      ansible.builtin.uri: &trigger_get
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.get
+          params:
+            output: ["triggerid", "description"]
+            hostids: ["{{ item_hostid }}"]
+            filter: {description: ["{{ dns_trigger_down }}", "{{ dns_trigger_wrong }}", "{{ fire_test_name }}"]}
+          id: 1
+      register: trigger_lookup
+      check_mode: false
+      no_log: true
+      failed_when: trigger_lookup.json.error is defined
+
+    - name: "{{ item_host }} — create the DNS-down trigger"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params:
+            description: "{{ dns_trigger_down }}"
+            # No answer on any poll in the last 3 minutes (three 1m polls),
+            # so one dropped UDP packet isn't an alert.
+            expression: "max(/{{ item_host }}/{{ dns_up_key }},3m)=0"
+            recovery_mode: 1   # recovery expression
+            recovery_expression: "last(/{{ item_host }}/{{ dns_up_key }})=1"
+            priority: 4        # High — every VLAN loses internal name resolution
+            manual_close: 0
+            comments: >-
+              Unbound on OPNsense ({{ dns_server_ip }}) has not answered an A
+              query for {{ dns_probe_name }} for 3 minutes. Check OPNsense
+              Services > Unbound DNS (service status, log). Background:
+              homelab-vault Network/OPNsense/dns.md.
+            tags:
+              - {tag: "component", value: "dns"}
+          id: 1
+      register: trigger_down_create
+      when: dns_trigger_down not in (trigger_lookup.json.result | map(attribute='description') | list)
+      no_log: true
+      changed_when: trigger_down_create.json is defined and trigger_down_create.json.result is defined
+      failed_when: trigger_down_create.json is defined and trigger_down_create.json.error is defined
+
+    - name: "{{ item_host }} — re-read DNS triggers (for the dependency id)"
+      ansible.builtin.uri: *trigger_get
+      register: trigger_lookup2
+      check_mode: false
+      no_log: true
+      failed_when: trigger_lookup2.json.error is defined
+
+    - name: "{{ item_host }} — set the DNS-down trigger id"
+      ansible.builtin.set_fact:
+        trigger_down_id: >-
+          {{ trigger_lookup2.json.result | selectattr('description', 'eq', dns_trigger_down)
+             | map(attribute='triggerid') | first | default('') }}
+
+    - name: "{{ item_host }} — create the wrong-address trigger"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params:
+            description: "{{ dns_trigger_wrong }}"
+            expression: >-
+              find(/{{ item_host }}/{{ dns_record_key }},,"like","{{ dns_probe_expected }}")=0
+            priority: 3        # Average
+            manual_close: 0
+            comments: >-
+              Unbound on OPNsense ({{ dns_server_ip }}) answers for
+              {{ dns_probe_name }} but not with {{ dns_probe_expected }}. Check
+              the host override in OPNsense Services > Unbound DNS > Overrides.
+              Background: homelab-vault Network/OPNsense/dns.md.
+            dependencies:
+              - {triggerid: "{{ trigger_down_id }}"}
+            tags:
+              - {tag: "component", value: "dns"}
+          id: 1
+      register: trigger_wrong_create
+      when:
+        - dns_trigger_wrong not in (trigger_lookup2.json.result | map(attribute='description') | list)
+        - trigger_down_id | length > 0
+      no_log: true
+      changed_when: trigger_wrong_create.json is defined and trigger_wrong_create.json.result is defined
+      failed_when: trigger_wrong_create.json is defined and trigger_wrong_create.json.error is defined
+
+    - name: "{{ item_host }} — create the TEMP fire-test trigger"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params:
+            description: "{{ fire_test_name }}"
+            expression: "max(/{{ item_host }}/{{ fire_test_key }},3m)=0"
+            priority: 1        # Information — temporary test object
+            manual_close: 1
+            tags:
+              - {tag: "component", value: "dns"}
+              - {tag: "temp", value: "fire-test"}
+          id: 1
+      register: trigger_fire_create
+      when:
+        - dns_fire_test | bool
+        - fire_test_name not in (trigger_lookup2.json.result | map(attribute='description') | list)
+      no_log: true
+      changed_when: trigger_fire_create.json is defined and trigger_fire_create.json.result is defined
+      failed_when: trigger_fire_create.json is defined and trigger_fire_create.json.error is defined
+
+    - name: "{{ item_host }} — disable the TEMP fire-test item"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.update
+          params:
+            itemid: "{{ item.itemid }}"
+            status: 1
+          id: 1
+      loop: >-
+        {{ item_lookup.json.result | selectattr('key_', 'eq', fire_test_key)
+           | selectattr('status', 'eq', '0') | list }}
+      loop_control: {label: "{{ item.itemid }}"}
+      register: fire_disable
+      when: dns_fire_test_disable | bool
+      no_log: true
+      changed_when: fire_disable.json is defined and fire_disable.json.result is defined
+      failed_when: fire_disable.json is defined and fire_disable.json.error is defined
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "items created: {{ item_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | map(attribute='json.result.itemids') | flatten }}"
+          - "items already present: {{ item_lookup.json.result | map(attribute='key_') | list }}"
+          - "DNS-down trigger: {{ 'created' if (trigger_down_create.changed | default(false)) else 'already present / skipped' }} (id {{ trigger_down_id | default('n/a') }})"
+          - "wrong-address trigger: {{ 'created' if (trigger_wrong_create.changed | default(false)) else 'already present / skipped' }}"
+          - "fire-test trigger: {{ 'created' if (trigger_fire_create.changed | default(false)) else 'not created this run' }}"
+          - "fire-test item disabled: {{ fire_disable.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | list | length > 0 }}"
