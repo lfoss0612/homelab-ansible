@@ -88,6 +88,9 @@
         group: root
         mode: "0755"
 
+    # No backup: true here. `ip netns exec` bind-mounts EVERY file in
+    # /etc/netns/<name>/ over /etc/<same name>, so a backup copy left in that
+    # directory makes every exec print a "Bind ... failed" warning.
     - name: Namespace DNS
       ansible.builtin.template:
         src: templates/desktop-vpn-netns/resolv.conf.j2
@@ -95,7 +98,6 @@
         owner: root
         group: root
         mode: "0644"
-        backup: true
       register: vpn_netns_resolv
 
     - name: Launchers
