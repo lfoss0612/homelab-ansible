@@ -88,6 +88,9 @@ openclaw_dns_split_domains:
   - home.lan
   - fosshomelab.duckdns.org
   - 10.in-addr.arpa
+# Post-check names. The internal one must not be the host's own name (that
+# comes from /etc/hosts, not DNS).
+openclaw_dns_split_check_internal_name: opnsense.home.lan
 openclaw_dns_split_check_public_name: api.telegram.org
 
 # Opt-in, per-host: mask networking.service (ifupdown) once systemd-networkd is

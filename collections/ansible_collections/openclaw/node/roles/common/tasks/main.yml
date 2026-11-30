@@ -928,30 +928,36 @@
   tags: dns
 
 # Real runs only: under --check nothing above was applied, so a query would
-# only describe the old config. "link:" in resolvectl's answer means a
-# per-link server answered; no link means the global (public) servers did.
-- name: Split DNS - post-check an internal name (must come from the link resolver)
-  ansible.builtin.command: resolvectl query {{ inventory_hostname }}
+# only describe the old config. The internal name must NOT be the host's own
+# (that is answered from /etc/hosts as "synthetic", no DNS involved - the
+# first apply on zabbix 2026-11-30 failed on exactly that). "link:" is NOT
+# proof of which server answered: resolvectl tags every reply with the
+# interface it arrived on, global-scope replies included. What these prove is
+# that both kinds of name resolve over the network after the change; which
+# upstream served each was verified once by packet capture
+# (scripts/probes/dns-upstream-capture.sh).
+- name: Split DNS - post-check an internal name resolves over DNS
+  ansible.builtin.command: resolvectl query {{ openclaw_dns_split_check_internal_name }}
   register: openclaw_dns_split_check_internal
   changed_when: false
   check_mode: false
   failed_when: >-
     openclaw_dns_split_check_internal.rc != 0
-    or 'link:' not in openclaw_dns_split_check_internal.stdout
+    or 'Data from: network' not in openclaw_dns_split_check_internal.stdout
   when:
     - not ansible_check_mode
     - openclaw_dns_split_public_resolvers | length > 0
     - (openclaw_dns_split_global is changed) or (openclaw_dns_split_link is changed)
   tags: dns
 
-- name: Split DNS - post-check a public name (must come from the global resolvers)
+- name: Split DNS - post-check a public name resolves over DNS
   ansible.builtin.command: resolvectl query {{ openclaw_dns_split_check_public_name }}
   register: openclaw_dns_split_check_public
   changed_when: false
   check_mode: false
   failed_when: >-
     openclaw_dns_split_check_public.rc != 0
-    or 'link:' in openclaw_dns_split_check_public.stdout
+    or 'Data from: network' not in openclaw_dns_split_check_public.stdout
   when:
     - not ansible_check_mode
     - openclaw_dns_split_public_resolvers | length > 0
