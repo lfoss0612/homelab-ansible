@@ -95,3 +95,18 @@ zabbix_api_token: !vault |
           61653936653532633662623030643932306236663264396334356231313466613165626438323832
           34343534383839303032373365333338353933343837643534643532643638396438663134313134
           36386133366465303035
+
+# --- Telegram bot token for the built-in "Telegram" media type ---------------
+#
+# Used by playbooks/zabbix-telegram-notifications.yml (read via hostvars, same
+# as zabbix_api_token above). NOT SET YET: Lester mints/vaults it by hand so the
+# value never passes through a Claude session. On a machine with the vault
+# password:
+#
+#   ansible-vault encrypt_string --name zabbix_telegram_bot_token
+#
+# paste the bot token at the prompt and press Ctrl+D TWICE without pressing
+# Enter first (Enter adds a trailing newline to the secret - see the second
+# rotation note above). Replace the commented line below with the output.
+#
+# zabbix_telegram_bot_token: !vault |

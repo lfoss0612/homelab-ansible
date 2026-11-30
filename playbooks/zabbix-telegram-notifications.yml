@@ -1,0 +1,263 @@
+---
+# Send Zabbix problem notifications (Warning and above) to Telegram.
+#
+# Uses the built-in "Telegram" webhook media type that ships with Zabbix 7.4.
+# Three objects, each get-then-update so re-runs are no-ops:
+#
+#   1. Media type "Telegram": parameter api_token set from the vaulted
+#      zabbix_telegram_bot_token (host_vars/zabbix.home.lan.yml), status
+#      enabled. Every other webhook parameter is sent back unchanged -
+#      mediatype.update replaces the whole parameters array, so dropping one
+#      would delete it.
+#   2. User "Admin": a Telegram media to chat id 9124256299, severity
+#      Warning+ (mask 60 = Warning 4 + Average 8 + High 16 + Disaster 32),
+#      active, 24x7. Existing medias are sent back as-is (user.update also
+#      replaces the whole medias array).
+#   3. Trigger action "Report problems to Zabbix administrators": enabled.
+#      Asserts first that Admin is a member of "Zabbix administrators", the
+#      group that action notifies, rather than silently changing membership.
+#
+# API permissions: mediatype.*, user.update of ANOTHER user and action.* are
+# Super admin only in Zabbix, and the shared zabbix_api_token's role also has
+# an API-method allowlist. Probed 2026-11-29: mediatype.get, user.get,
+# usergroup.get, action.get and role.get all came back "No permissions to
+# call". The preflight below stops with that message instead of half-applying.
+# Fix in the UI (token.create is refused to this token, see
+# rotate-zabbix-api-token.yml): Users > User roles > the token user's role >
+# API methods, allow mediatype.get, mediatype.update, user.get, user.update,
+# usergroup.get, action.get, action.update - and the role type must be Super
+# admin for mediatype.* and for editing Admin's medias.
+#
+# Not in this play: a public fallback resolver on the Zabbix VM. The
+# openclaw common role deliberately strips public DNS= siblings of 10.0.5.1
+# from networkd files (the 2026-08-26 silent-NXDOMAIN incident, see
+# collections/.../roles/common/tasks/main.yml "Public resolvers listed as
+# SIBLINGS"), and zabbix is an openclaw node, so it would be reverted weekly.
+#
+# no_log on every API call, same reason as zabbix-opnsense-wan-gateway-monitoring.yml.
+#
+# Usage:
+#   ansible-playbook playbooks/zabbix-telegram-notifications.yml --check --diff
+#   ansible-playbook playbooks/zabbix-telegram-notifications.yml
+
+- name: Zabbix problem notifications to Telegram
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    telegram_bot_token: "{{ hostvars['zabbix.home.lan'].zabbix_telegram_bot_token | default('') }}"
+
+    telegram_mediatype_name: "Telegram"
+    telegram_user: "Admin"
+    telegram_chat_id: "9124256299"
+    telegram_severity_mask: 60
+    telegram_action_name: "Report problems to Zabbix administrators"
+    telegram_admin_group: "Zabbix administrators"
+
+  tasks:
+    # ---- preflight ---------------------------------------------------------
+    - name: Preflight - read the Telegram media type
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: mediatype.get
+          params:
+            output: extend
+            filter: {name: ["{{ telegram_mediatype_name }}"]}
+          id: 1
+      register: mt_lookup
+      check_mode: false
+      no_log: true
+      failed_when: false
+
+    - name: Preflight - stop if the API token cannot manage media types
+      ansible.builtin.assert:
+        that:
+          - mt_lookup.json is defined
+          - mt_lookup.json.error is not defined
+          - (mt_lookup.json.result | default([]) | length) == 1
+        fail_msg: >-
+          mediatype.get for "{{ telegram_mediatype_name }}" failed:
+          {{ mt_lookup.json.error.data | default(mt_lookup.json.error.message)
+             | default('media type not found') if mt_lookup.json is defined
+             else (mt_lookup.msg | default('no response')) }}.
+          See this playbook's header for the role permissions it needs.
+        quiet: true
+
+    - name: Preflight - stop if the bot token is not vaulted yet (real run only)
+      ansible.builtin.assert:
+        that: telegram_bot_token | length > 0
+        fail_msg: >-
+          zabbix_telegram_bot_token is not set in host_vars/zabbix.home.lan.yml.
+          See the comment there for the ansible-vault command.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Warn that the bot token is missing (dry run continues)
+      ansible.builtin.debug:
+        msg: >-
+          zabbix_telegram_bot_token is not set yet - the media type update is
+          shown as if it were, but a real run will refuse to start.
+      when: ansible_check_mode and telegram_bot_token | length == 0
+
+    # ---- 1. media type -----------------------------------------------------
+    - name: Media type - work out the desired parameters
+      ansible.builtin.set_fact:
+        mt: "{{ mt_lookup.json.result[0] }}"
+        mt_params_desired: >-
+          {{ mt_lookup.json.result[0].parameters
+             | map('combine', {})
+             | rejectattr('name', 'eq', 'api_token') | list
+             + [{'name': 'api_token', 'value': telegram_bot_token}] }}
+        mt_token_current: >-
+          {{ (mt_lookup.json.result[0].parameters
+              | selectattr('name', 'eq', 'api_token') | map(attribute='value')
+              | list + [''])[0] }}
+      no_log: true
+
+    - name: Media type - enable it and set the bot token
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: mediatype.update
+          params:
+            mediatypeid: "{{ mt.mediatypeid }}"
+            status: 0
+            parameters: "{{ mt_params_desired }}"
+          id: 1
+      register: mt_update
+      when: mt.status | string != '0' or mt_token_current != telegram_bot_token
+      no_log: true
+      changed_when: true
+      failed_when: mt_update.json is defined and mt_update.json.error is defined
+
+    # ---- 2. Admin's Telegram media ----------------------------------------
+    - name: User - read {{ telegram_user }} and its medias
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: user.get
+          params:
+            output: ["userid", "username"]
+            filter: {username: ["{{ telegram_user }}"]}
+            selectMedias: ["mediaid", "mediatypeid", "sendto", "active", "severity", "period"]
+            selectUsrgrps: ["usrgrpid", "name"]
+          id: 1
+      register: user_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        user_lookup.json.error is defined
+        or (user_lookup.json.result | default([]) | length) != 1
+
+    - name: User - work out the desired medias
+      ansible.builtin.set_fact:
+        tg_user: "{{ user_lookup.json.result[0] }}"
+        tg_media_wanted:
+          mediatypeid: "{{ mt.mediatypeid }}"
+          sendto: "{{ telegram_chat_id }}"
+          active: "0"
+          severity: "{{ telegram_severity_mask | string }}"
+          period: "1-7,00:00-24:00"
+        tg_existing: >-
+          {{ user_lookup.json.result[0].medias
+             | selectattr('mediatypeid', 'eq', mt.mediatypeid)
+             | selectattr('sendto', 'eq', telegram_chat_id) | list }}
+
+    - name: User - add or correct the Telegram media on {{ telegram_user }}
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: user.update
+          params:
+            userid: "{{ tg_user.userid }}"
+            medias: >-
+              {{ (tg_user.medias | rejectattr('mediaid', 'in', tg_existing | map(attribute='mediaid') | list) | list)
+                 + [tg_media_wanted | combine({'mediaid': tg_existing[0].mediaid} if tg_existing else {})] }}
+          id: 1
+      register: user_update
+      when: >-
+        tg_existing | length == 0
+        or tg_existing[0].active | string != '0'
+        or tg_existing[0].severity | string != telegram_severity_mask | string
+      no_log: true
+      changed_when: true
+      failed_when: user_update.json is defined and user_update.json.error is defined
+
+    # ---- 3. trigger action -------------------------------------------------
+    - name: Action - confirm {{ telegram_user }} is in {{ telegram_admin_group }}
+      ansible.builtin.assert:
+        that: telegram_admin_group in (tg_user.usrgrps | map(attribute='name') | list)
+        fail_msg: >-
+          {{ telegram_user }} is not in "{{ telegram_admin_group }}" (groups:
+          {{ tg_user.usrgrps | map(attribute='name') | join(', ') }}), so the
+          action would not notify it. Add it by hand or extend this play.
+        quiet: true
+
+    - name: Action - read "{{ telegram_action_name }}"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: action.get
+          params:
+            output: ["actionid", "name", "status"]
+            filter: {name: ["{{ telegram_action_name }}"], eventsource: 0}
+          id: 1
+      register: action_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        action_lookup.json.error is defined
+        or (action_lookup.json.result | default([]) | length) != 1
+
+    - name: Action - enable "{{ telegram_action_name }}"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: action.update
+          params:
+            actionid: "{{ action_lookup.json.result[0].actionid }}"
+            status: 0
+          id: 1
+      register: action_update
+      when: action_lookup.json.result[0].status | string != '0'
+      no_log: true
+      changed_when: true
+      failed_when: action_update.json is defined and action_update.json.error is defined
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          media type {{ telegram_mediatype_name }}:
+          {{ 'updated' if mt_update is changed else 'already enabled with this token' }};
+          {{ telegram_user }} Telegram media:
+          {{ 'set' if user_update is changed else 'already present' }};
+          action "{{ telegram_action_name }}":
+          {{ 'enabled' if action_update is changed else 'already enabled' }}.
