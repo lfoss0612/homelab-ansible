@@ -471,10 +471,14 @@
   notify: restart systemd-resolved
   tags: dns
 
+# 60-openclaw-split-dns.conf is excluded: it is this role's own split-DNS
+# drop-in (see "Split DNS" below), deliberately public-only, and owned by the
+# tasks there - including its removal on hosts that don't opt in.
 - name: Find systemd-resolved drop-ins
   ansible.builtin.find:
     paths: /etc/systemd/resolved.conf.d
     patterns: "*.conf"
+    excludes: ["60-openclaw-split-dns.conf"]
   register: openclaw_resolved_dropins
   when: "'systemd-resolved.service' in ansible_facts.services"
   tags: dns
@@ -794,6 +798,170 @@
     - openclaw_resolved_standardize
     - openclaw_resolved_cutover_needed
     - openclaw_resolved_precheck.rc == 0
+  tags: dns
+
+# --- Split DNS (opt-in per host) ----------------------------------------------
+# For a host that must still resolve PUBLIC names when Unbound is down (the
+# Zabbix server, so Telegram alerts about an OPNsense/Unbound outage still go
+# out). Not the sibling pattern removed above: here the internal resolver and
+# the public ones never serve the same names, so resolved can't drift onto
+# 8.8.8.8 for .home.lan.
+#
+#   link  (<network file>.d/60-openclaw-split-dns.conf):
+#         Domains=~home.lan ~fosshomelab.duckdns.org ~10.in-addr.arpa
+#         DNSDefaultRoute=no   -> those zones go ONLY to the link's DNS=10.0.5.1
+#   global (resolved.conf.d/60-openclaw-split-dns.conf):
+#         DNS=<public resolvers> -> every other name, never via Unbound
+#
+# The link's own DNS= line (in the base .network file) is untouched, so the
+# sibling-stripping tasks above still see only the internal resolver there;
+# the global drop-in is excluded from the drop-in scan by name. A host without
+# openclaw_dns_split_public_resolvers gets both drop-ins removed, so turning it
+# off is just unsetting the variable. Applied inline (not via handlers) so the
+# post-check can run in the same pass without flushing unrelated handlers.
+- name: Split DNS - check the opt-in is usable
+  ansible.builtin.stat:
+    path: "/etc/systemd/network/{{ openclaw_dns_split_network_file }}"
+  register: openclaw_dns_split_netfile
+  when: openclaw_dns_split_public_resolvers | length > 0
+  tags: dns
+
+- name: Split DNS - refuse an unusable opt-in
+  ansible.builtin.assert:
+    that:
+      - "'systemd-resolved.service' in ansible_facts.services"
+      - "'systemd-networkd.service' in ansible_facts.services"
+      - openclaw_dns_split_netfile.stat.exists
+      - openclaw_dns_resolver not in openclaw_dns_split_public_resolvers
+      - openclaw_dns_split_domains | length > 0
+    fail_msg: >-
+      openclaw_dns_split_* is set on {{ inventory_hostname }} but needs
+      systemd-resolved + systemd-networkd, an existing
+      /etc/systemd/network/{{ openclaw_dns_split_network_file }}, at least one
+      routing domain, and public resolvers that don't include
+      {{ openclaw_dns_resolver }}.
+    quiet: true
+  when: openclaw_dns_split_public_resolvers | length > 0
+  tags: dns
+
+- name: Split DNS - make sure both drop-in directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/systemd/resolved.conf.d
+    - "/etc/systemd/network/{{ openclaw_dns_split_network_file }}.d"
+  when: openclaw_dns_split_public_resolvers | length > 0
+  tags: dns
+
+- name: Split DNS - global public resolvers for non-internal names
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/60-openclaw-split-dns.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (openclaw.node.common, openclaw_dns_split_*). Do not edit.
+      # Internal zones are routed to the link's resolver by the networkd drop-in.
+      [Resolve]
+      DNS={{ openclaw_dns_split_public_resolvers | join(' ') }}
+  register: openclaw_dns_split_global
+  when: openclaw_dns_split_public_resolvers | length > 0
+  tags: dns
+
+- name: Split DNS - route internal zones only to the link resolver
+  ansible.builtin.copy:
+    dest: "/etc/systemd/network/{{ openclaw_dns_split_network_file }}.d/60-openclaw-split-dns.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (openclaw.node.common, openclaw_dns_split_*). Do not edit.
+      [Network]
+      Domains={{ openclaw_dns_split_domains | map('regex_replace', '^', '~') | join(' ') }}
+      DNSDefaultRoute=no
+  register: openclaw_dns_split_link
+  when: openclaw_dns_split_public_resolvers | length > 0
+  tags: dns
+
+- name: Split DNS - find drop-ins left on a host that no longer opts in
+  ansible.builtin.find:
+    paths: [/etc/systemd/network, /etc/systemd/resolved.conf.d]
+    patterns: "60-openclaw-split-dns.conf"
+    recurse: true
+  register: openclaw_dns_split_leftovers
+  when: openclaw_dns_split_public_resolvers | length == 0
+  tags: dns
+
+- name: Split DNS - remove those drop-ins
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ openclaw_dns_split_leftovers.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: openclaw_dns_split_removed
+  when: openclaw_dns_split_public_resolvers | length == 0
+  tags: dns
+
+- name: Split DNS - restart resolved to pick up the change
+  ansible.builtin.systemd:
+    name: systemd-resolved.service
+    state: restarted
+  when: >-
+    (openclaw_dns_split_global is changed)
+    or (openclaw_dns_split_link is changed)
+    or (openclaw_dns_split_removed is changed)
+  tags: dns
+
+# networkctl reload, not a networkd restart - see the reload handler's comment.
+- name: Split DNS - reload networkd so it pushes the link domains to resolved
+  ansible.builtin.command: networkctl reload
+  when: >-
+    (openclaw_dns_split_global is changed)
+    or (openclaw_dns_split_link is changed)
+    or (openclaw_dns_split_removed is changed)
+  changed_when: true
+  tags: dns
+
+# Real runs only: under --check nothing above was applied, so a query would
+# only describe the old config. The internal name must NOT be the host's own
+# (that is answered from /etc/hosts as "synthetic", no DNS involved - the
+# first apply on zabbix 2026-11-30 failed on exactly that). "link:" is NOT
+# proof of which server answered: resolvectl tags every reply with the
+# interface it arrived on, global-scope replies included. What these prove is
+# that both kinds of name resolve over the network after the change; which
+# upstream served each was verified once by packet capture
+# (scripts/probes/dns-upstream-capture.sh).
+- name: Split DNS - post-check an internal name resolves over DNS
+  ansible.builtin.command: resolvectl query {{ openclaw_dns_split_check_internal_name }}
+  register: openclaw_dns_split_check_internal
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    openclaw_dns_split_check_internal.rc != 0
+    or 'Data from: network' not in openclaw_dns_split_check_internal.stdout
+  when:
+    - not ansible_check_mode
+    - openclaw_dns_split_public_resolvers | length > 0
+    - (openclaw_dns_split_global is changed) or (openclaw_dns_split_link is changed)
+  tags: dns
+
+- name: Split DNS - post-check a public name resolves over DNS
+  ansible.builtin.command: resolvectl query {{ openclaw_dns_split_check_public_name }}
+  register: openclaw_dns_split_check_public
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    openclaw_dns_split_check_public.rc != 0
+    or 'Data from: network' not in openclaw_dns_split_check_public.stdout
+  when:
+    - not ansible_check_mode
+    - openclaw_dns_split_public_resolvers | length > 0
+    - (openclaw_dns_split_global is changed) or (openclaw_dns_split_link is changed)
   tags: dns
 
 # --- systemd-networkd static config correction -------------------------------
