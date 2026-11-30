@@ -1,0 +1,65 @@
+---
+# Single-run: pending - drop the dormant 8.8.8.8 nameserver from zabbix's netplan file
+#
+# /etc/netplan/50-cloud-init.yaml on zabbix lists nameservers 10.0.5.1 AND
+# 8.8.8.8 for enp6s18. It is dormant today: netplan renders it to
+# /run/systemd/network/10-netplan-enp6s18.network, which sorts after (and so
+# loses to) /etc/systemd/network/10-enp6s18.network (DNS=10.0.5.1 only, plus
+# the split-DNS drop-in from the openclaw common role). But if that /etc file
+# ever went away, the netplan one would win and put 8.8.8.8 next to 10.0.5.1
+# as a sibling - the 2026-08-26 silent-NXDOMAIN bug. Requested by Lester
+# 2026-11-30.
+#
+# Single-run because nothing regenerates the file: cloud-init is disabled on
+# zabbix (/etc/cloud/cloud-init.disabled, `cloud-init status` = disabled,
+# checked 2026-11-30 with scripts/probes/cloud-init-network.sh).
+#
+# Deliberately NO `netplan apply` / `netplan generate` / networkd restart:
+# the live link is owned by the /etc networkd file, and the /run copy is
+# regenerated from this file at the next boot anyway.
+#
+# Usage:
+#   ansible-playbook playbooks/once-zabbix-netplan-drop-8888.yml --check --diff
+#   ansible-playbook playbooks/once-zabbix-netplan-drop-8888.yml
+
+- name: Drop 8.8.8.8 from zabbix's dormant netplan config
+  hosts: zabbix.home.lan
+  gather_facts: false
+
+  vars:
+    netplan_file: /etc/netplan/50-cloud-init.yaml
+    netplan_backup: /etc/netplan/50-cloud-init.yaml.bak-2026-11-30
+
+  tasks:
+    - name: Read the netplan file
+      ansible.builtin.slurp:
+        path: "{{ netplan_file }}"
+      register: netplan_raw
+
+    - name: Refuse unless 10.0.5.1 stays listed after the removal
+      ansible.builtin.assert:
+        that:
+          - (netplan_raw.content | b64decode) is search('(?m)^\s*-\s*10\.0\.5\.1\s*$')
+        fail_msg: >-
+          {{ netplan_file }} does not list 10.0.5.1 as a nameserver; removing
+          8.8.8.8 would empty the block. Not touching it - check by hand.
+        quiet: true
+
+    # Not a .yaml name, so netplan ignores it. Only written the first time.
+    - name: Back up the netplan file before editing
+      ansible.builtin.copy:
+        src: "{{ netplan_file }}"
+        dest: "{{ netplan_backup }}"
+        remote_src: true
+        force: false
+        owner: root
+        group: root
+        mode: "0600"
+      when: (netplan_raw.content | b64decode) is search('(?m)^\s*-\s*8\.8\.8\.8\s*$')
+
+    - name: Remove the 8.8.8.8 nameserver entry
+      ansible.builtin.lineinfile:
+        path: "{{ netplan_file }}"
+        regexp: '^\s*-\s*8\.8\.8\.8\s*$'
+        state: absent
+        validate: python3 -c "import sys, yaml; yaml.safe_load(open(sys.argv[1]))" %s
