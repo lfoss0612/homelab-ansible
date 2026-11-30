@@ -96,6 +96,22 @@ zabbix_api_token: !vault |
           34343534383839303032373365333338353933343837643534643532643638396438663134313134
           36386133366465303035
 
+# --- Split DNS (openclaw.node.common "Split DNS") ------------------------------
+#
+# Internal zones (home.lan, fosshomelab.duckdns.org, 10.in-addr.arpa - role
+# default list) go only to Unbound (10.0.5.1, the link's DNS= in
+# 10-enp6s18.network); every other name goes only to Cloudflare. So Telegram
+# alerts still resolve api.telegram.org when Unbound is down, and .home.lan
+# can never leak to / NXDOMAIN from a public resolver (the 2026-08-26 sibling
+# bug). Requested by Lester 2026-11-30. Rollback: delete these two lines and
+# re-run deploy-openclaw.yml --tags dns --limit zabbix.home.lan; the role
+# removes both drop-ins.
+#
+# The live link is ens18 (altname enp6s18); 10-enp6s18.network matches it by
+# altname and sorts ahead of netplan's dormant /run/.../10-netplan-enp6s18.network.
+openclaw_dns_split_public_resolvers: [1.1.1.1, 1.0.0.1]
+openclaw_dns_split_network_file: 10-enp6s18.network
+
 # --- Telegram bot token for the built-in "Telegram" media type ---------------
 #
 # Used by playbooks/zabbix-telegram-notifications.yml (read via hostvars, same

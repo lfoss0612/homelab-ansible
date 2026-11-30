@@ -72,6 +72,24 @@ openclaw_dns_resolver: "{{ ansible_default_ipv4.gateway }}"
 # flip. See host_vars/pbs.home.lan.yml for the first one.
 openclaw_resolved_standardize: false
 
+# Opt-in, per-host: split DNS (see "Split DNS" in tasks/main.yml). Empty list
+# (default) = off, and any split-DNS drop-ins this role wrote are removed.
+# When set, the zones below are answered only by the link's own DNS=
+# (Unbound) and everything else only by these public resolvers.
+# openclaw_dns_split_network_file is the existing .network file (basename in
+# /etc/systemd/network) that owns the host's LAN link.
+openclaw_dns_split_public_resolvers: []
+openclaw_dns_split_network_file: ""
+# Every zone Unbound answers differently from public DNS: home.lan, the
+# fosshomelab.duckdns.org host overrides (internal 10.0.3.1, publicly the WAN
+# IP), and LAN reverse lookups (overrides publish PTRs). No Unbound forward
+# zones exist (checked 2026-11-29); add one here if that changes.
+openclaw_dns_split_domains:
+  - home.lan
+  - fosshomelab.duckdns.org
+  - 10.in-addr.arpa
+openclaw_dns_split_check_public_name: api.telegram.org
+
 # Opt-in, per-host: mask networking.service (ifupdown) once systemd-networkd is
 # confirmed to already own the interface for real. Same rollout philosophy as
 # openclaw_resolved_standardize -- a pre-migration audit per host before
