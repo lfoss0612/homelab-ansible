@@ -28,11 +28,11 @@
 # usergroup.get, action.get, action.update - and the role type must be Super
 # admin for mediatype.* and for editing Admin's medias.
 #
-# Not in this play: a public fallback resolver on the Zabbix VM. The
-# openclaw common role deliberately strips public DNS= siblings of 10.0.5.1
-# from networkd files (the 2026-08-26 silent-NXDOMAIN incident, see
-# collections/.../roles/common/tasks/main.yml "Public resolvers listed as
-# SIBLINGS"), and zabbix is an openclaw node, so it would be reverted weekly.
+# DNS: Telegram delivery must not depend on Unbound, so the Zabbix VM runs
+# split DNS (api.telegram.org via 1.1.1.1, internal zones via 10.0.5.1). That
+# lives in the openclaw common role ("Split DNS", opt-in in
+# host_vars/zabbix.home.lan.yml), not here, because that role owns DNS on
+# every openclaw node and would otherwise strip a public resolver weekly.
 #
 # no_log on every API call, same reason as zabbix-opnsense-wan-gateway-monitoring.yml.
 #
