@@ -252,12 +252,18 @@
       changed_when: true
       failed_when: action_update.json is defined and action_update.json.error is defined
 
+    # Computed from the pre-change state (the same tests as each update's
+    # `when`), not from `is changed`: under --check the uri updates are
+    # skipped, so `is changed` would wrongly say "already" for everything.
     - name: Report
       ansible.builtin.debug:
         msg: >-
+          {% set verb = 'would be ' if ansible_check_mode else '' %}
           media type {{ telegram_mediatype_name }}:
-          {{ 'updated' if mt_update is changed else 'already enabled with this token' }};
+          {{ (verb ~ 'enabled/token set') if (mt.status | string != '0' or mt_token_current != telegram_bot_token) else 'already enabled with this token' }};
           {{ telegram_user }} Telegram media:
-          {{ 'set' if user_update is changed else 'already present' }};
+          {{ (verb ~ 'added/corrected') if (tg_existing | length == 0
+               or tg_existing[0].active | string != '0'
+               or tg_existing[0].severity | string != telegram_severity_mask | string) else 'already present' }};
           action "{{ telegram_action_name }}":
-          {{ 'enabled' if action_update is changed else 'already enabled' }}.
+          {{ (verb ~ 'enabled') if action_lookup.json.result[0].status | string != '0' else 'already enabled' }}.
