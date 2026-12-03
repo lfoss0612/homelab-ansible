@@ -1,0 +1,66 @@
+---
+# Stop discovering ReplicaSets with 0 desired replicas (old rollout leftovers).
+# On 2026-12-02, 260 of 325 ReplicaSets were at 0, i.e. 1,300 of the ~8,100 items behind
+# rke2-proxy. The template rule "Kubernetes cluster state by HTTP" / kube.replicaset.discovery
+# (itemid 60138, linked only to k8s-master.home.lan) discovered from
+# kube_replicaset_status_replicas with no value filter. Its LLD lifetime is 0, so ReplicaSets
+# that drop out are removed by the server on the next discovery run (no item.delete needed).
+#
+# New preprocessing: Prometheus to JSON on kube_replicaset_spec_replicas (DESIRED, so a
+# ReplicaSet that should have pods but has none, the case the mismatch alert exists for, is
+# kept), then a JSONPath step dropping value "0", then the template's original 3h
+# discard-unchanged heartbeat. Verified offline against live kube-state-metrics: spec>0 and
+# status>0 are the same 65 ReplicaSets.
+#
+# Rollback: run with -e rollback=true (restores the original single-metric pattern on
+# kube_replicaset_status_replicas, no filter).
+# Usage: scripts/run-working-tree.sh playbooks/zabbix-replicaset-lld-skip-empty.yml   (dry run)
+#        scripts/run-working-tree.sh --apply playbooks/zabbix-replicaset-lld-skip-empty.yml
+- name: Skip empty ReplicaSets in the kube.replicaset.discovery template rule
+  hosts: localhost
+  gather_facts: false
+  become: false
+  vars:
+    zabbix_api: "http://10.0.5.9/zabbix/api_jsonrpc.php"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    template_rule_id: "60138"
+    rollback: false
+    new_preprocessing:
+      - {type: "23", params: "kube_replicaset_spec_replicas", error_handler: "0", error_handler_params: ""}
+      - {type: "12", params: "$[?(@.value != '0')]", error_handler: "0", error_handler_params: ""}
+      - {type: "20", params: "3h", error_handler: "0", error_handler_params: ""}
+    old_preprocessing:
+      - {type: "23", params: "kube_replicaset_status_replicas", error_handler: "0", error_handler_params: ""}
+      - {type: "20", params: "3h", error_handler: "0", error_handler_params: ""}
+  tasks:
+    - name: Read current rule
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body: {jsonrpc: "2.0", id: 1, method: discoveryrule.get,
+               params: {output: [itemid, key_], itemids: ["{{ template_rule_id }}"], selectPreprocessing: extend}}
+      register: cur
+      check_mode: false
+      no_log: true
+    - name: Show current vs wanted
+      ansible.builtin.debug:
+        msg:
+          current: "{{ cur.json.result[0].preprocessing | map(attribute='params') | list }}"
+          wanted: "{{ (old_preprocessing if rollback | bool else new_preprocessing) | map(attribute='params') | list }}"
+    - name: Update template rule preprocessing
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body: {jsonrpc: "2.0", id: 2, method: discoveryrule.update,
+               params: {itemid: "{{ template_rule_id }}",
+                        preprocessing: "{{ old_preprocessing if rollback | bool else new_preprocessing }}"}}
+      register: upd
+      no_log: true
+      when: cur.json.result[0].key_ == 'kube.replicaset.discovery'
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ upd.json | default('skipped in check mode') }}"
