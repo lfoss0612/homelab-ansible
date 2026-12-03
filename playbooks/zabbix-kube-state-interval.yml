@@ -1,0 +1,44 @@
+---
+# Poll the kube-state-metrics master item less often. Its ~4,700 dependent items are all
+# re-processed on every poll, which made rke2-proxy the top CPU consumer on k8s-master (pve
+# ran at 83-87C). Default 5m; rollback with -e interval=1m.
+# The item (itemid 75884 on k8s-master.home.lan) is inherited from template item 40014, so
+# the change is made on the TEMPLATE item, the only place Zabbix allows it.
+# Usage: scripts/run-working-tree.sh playbooks/zabbix-kube-state-interval.yml          (dry run)
+#        scripts/run-working-tree.sh --apply playbooks/zabbix-kube-state-interval.yml
+- name: Set kube.state.metrics poll interval on the template
+  hosts: localhost
+  gather_facts: false
+  become: false
+  vars:
+    zabbix_api: "http://10.0.5.9/zabbix/api_jsonrpc.php"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    template_item_id: "40014"
+    interval: "5m"
+  tasks:
+    - name: Read current item
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body: {jsonrpc: "2.0", id: 1, method: item.get,
+               params: {output: [itemid, key_, delay], itemids: ["{{ template_item_id }}"], selectHosts: [host]}}
+      register: cur
+      check_mode: false
+      no_log: true
+    - name: Show current vs wanted
+      ansible.builtin.debug:
+        msg: "{{ cur.json.result[0].hosts[0].host }} / {{ cur.json.result[0].key_ }}: delay {{ cur.json.result[0].delay }} -> {{ interval }}"
+    - name: Update delay
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body: {jsonrpc: "2.0", id: 2, method: item.update, params: {itemid: "{{ template_item_id }}", delay: "{{ interval }}"}}
+      register: upd
+      no_log: true
+      when: cur.json.result[0].key_ == 'kube.state.metrics'
+    - ansible.builtin.debug:
+        msg: "{{ upd.json | default('skipped in check mode') }}"
