@@ -1,0 +1,138 @@
+---
+# Schedule SMART self-tests through smartd, and keep the drives from spinning
+# down so a long test is not cut short.
+#
+# Usage (from the control node):
+#   ansible-playbook playbooks/smart-selftest-schedule.yml --check --diff
+#   ansible-playbook playbooks/smart-selftest-schedule.yml
+#
+# Driven by `smart_selftest_disks` in host_vars (list of {id, schedule}, where id
+# is the /dev/disk/by-id name and schedule is a smartd `-s` regex). A host in
+# [smart_monitored] without that var is left untouched.
+#
+# Why the spin-down guard: before 2026-12-04 nothing scheduled self-tests on pbs
+# (smartd.conf was a bare DEVICESCAN line), and the hand-started extended tests
+# on the backup10tb disks kept ending "Aborted by host" at 90% remaining. A
+# drive that drops to standby mid-test aborts it. The guard sets the drive's
+# standby (spin-down) timer to off via SAT passthrough at boot and every
+# Tuesday 03:45 -- ahead of smartd's 04:xx long-test slot -- because the
+# setting is volatile and is lost whenever the USB enclosure power-cycles.
+# The drives' APM levels (128/164) already exclude standby; this covers the
+# standby timer itself. A sleep timer inside the enclosure's own bridge
+# firmware, if any, is not reachable from the OS.
+
+- name: SMART self-test schedule and spin-down guard
+  hosts: smart_monitored
+  become: true
+
+  handlers:
+    - name: systemd_daemon_reload
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: restart_smartd
+      ansible.builtin.systemd_service:
+        name: smartmontools
+        state: restarted
+
+  tasks:
+    - name: Skip hosts with no self-test schedule defined
+      ansible.builtin.meta: end_host
+      when: smart_selftest_disks | default([]) | length == 0
+
+    - name: Check that every scheduled disk is present
+      ansible.builtin.stat:
+        path: "/dev/disk/by-id/{{ item.id }}"
+      loop: "{{ smart_selftest_disks }}"
+      register: smart_selftest_disk_stat
+
+    - name: Fail if a scheduled disk is missing
+      ansible.builtin.assert:
+        that: smart_selftest_disk_stat.results | rejectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          Missing on {{ inventory_hostname }}:
+          {{ smart_selftest_disk_stat.results | rejectattr('stat.exists')
+             | map(attribute='item.id') | join(', ') }}
+
+    # Explicit device lines must come BEFORE DEVICESCAN; smartd (7.x) then
+    # scans only the devices not already listed, so the other disks keep the
+    # existing DEVICESCAN behaviour. No `-n standby` on these lines: with it,
+    # smartd skips a due test if the disk happens to be asleep.
+    - name: Add per-disk self-test schedules to smartd.conf
+      ansible.builtin.blockinfile:
+        path: /etc/smartd.conf
+        marker: "# {mark} ANSIBLE MANAGED: smart-selftest-schedule.yml"
+        insertbefore: '^DEVICESCAN'
+        block: |
+          {% for d in smart_selftest_disks %}
+          /dev/disk/by-id/{{ d.id }} -d sat -a -m root -M exec /usr/share/smartmontools/smartd-runner -s {{ d.schedule }}
+          {% endfor %}
+        validate: /usr/sbin/smartd -q showtests -c %s
+      notify: restart_smartd
+
+    - name: Install the spin-down guard service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/smart-nospindown.service
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by homelab-ansible playbooks/smart-selftest-schedule.yml
+          [Unit]
+          Description=Disable drive standby (spin-down) timer ahead of SMART long tests
+          After=local-fs.target
+
+          [Service]
+          Type=oneshot
+          {% for d in smart_selftest_disks %}
+          ExecStart=/usr/sbin/smartctl -d sat -s standby,off /dev/disk/by-id/{{ d.id }}
+          {% endfor %}
+      notify: systemd_daemon_reload
+
+    - name: Install the spin-down guard timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/smart-nospindown.timer
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by homelab-ansible playbooks/smart-selftest-schedule.yml
+          [Unit]
+          Description=Re-apply no-spin-down at boot and before the Tuesday SMART long-test slot
+
+          [Timer]
+          OnBootSec=2min
+          OnCalendar=Tue *-*-* 03:45
+          AccuracySec=1min
+
+          [Install]
+          WantedBy=timers.target
+      notify: systemd_daemon_reload
+
+    - name: Flush handlers so systemd sees the new units
+      ansible.builtin.meta: flush_handlers
+
+    # Under --check the unit files were not really written, so systemd cannot
+    # find them; these two only make sense on a real run.
+    - name: Enable and start the spin-down guard timer
+      when: not ansible_check_mode
+      ansible.builtin.systemd_service:
+        name: smart-nospindown.timer
+        enabled: true
+        state: started
+
+    - name: Apply the spin-down guard now
+      when: not ansible_check_mode
+      ansible.builtin.systemd_service:
+        name: smart-nospindown.service
+        state: started
+
+    - name: Show the self-tests smartd now has scheduled
+      ansible.builtin.command: /usr/sbin/smartd -q showtests
+      register: smart_selftest_showtests
+      changed_when: false
+      check_mode: false
+
+    - name: Report scheduled tests
+      ansible.builtin.debug:
+        msg: "{{ smart_selftest_showtests.stdout_lines | select('search', 'type [LS]') | list }}"
