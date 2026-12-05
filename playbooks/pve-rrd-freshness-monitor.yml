@@ -1,0 +1,142 @@
+---
+# Deploy pvestatd RRD freshness monitoring to the Proxmox nodes.
+#
+# Usage:
+#   scripts/run-working-tree.sh playbooks/pve-rrd-freshness-monitor.yml            # dry run
+#   scripts/run-working-tree.sh --apply playbooks/pve-rrd-freshness-monitor.yml
+#
+# homelab-vault TODO.md hardening item 5: when pvestatd or rrdcached hangs, the
+# Proxmox graphs flatline and nothing alerts. A root timer runs
+# scripts/pve-rrd-freshness.sh every 2 minutes and pushes the age of this node's
+# own RRD data (pve.rrd.node.age, seconds) via zabbix_sender. See the script header
+# for why this is a timer and not an agent item (the RRD directory is root-only).
+#
+# Two halves, as with oom-kill-monitor.yml: the server-side trapper item and
+# triggers come from playbooks/pve-rrd-freshness-zabbix-setup.yml. Run that one
+# FIRST, or the initial push below is accepted and silently discarded.
+#
+# zabbix-sender is already present on all three nodes (oom-kill-monitor.yml installs
+# it); the install task stays so a rebuilt node does not depend on run order.
+
+- name: Deploy pvestatd RRD freshness monitoring
+  hosts: proxmox_hosts
+  become: true
+
+  handlers:
+    - name: systemd_daemon_reload
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+  tasks:
+    - name: Ensure zabbix_sender is installed
+      ansible.builtin.apt:
+        name: zabbix-sender
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    # `command -v` is a shell builtin, so this has to be `shell`.
+    - name: Check for the tools the monitor depends on
+      ansible.builtin.shell: "command -v {{ item }}"
+      loop:
+        - perl
+        - zabbix_sender
+      register: rrd_tooling
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # RRDs.pm comes from librrds-perl, a pve-manager dependency. The rrdtool CLI is
+    # NOT installed on PVE, which is why the script uses perl.
+    - name: Check that the RRDs perl module loads
+      ansible.builtin.command: perl -MRRDs -e 1
+      register: rrd_perl
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Fail loudly when a dependency is missing
+      ansible.builtin.assert:
+        that:
+          - rrd_tooling.results | selectattr('rc', 'ne', 0) | list | length == 0
+          - rrd_perl.rc == 0
+        fail_msg: >-
+          Missing on {{ inventory_hostname }}:
+          {{ (rrd_tooling.results | selectattr('rc', 'ne', 0) | map(attribute='item') | list
+              + ([] if rrd_perl.rc == 0 else ['RRDs perl module (librrds-perl)'])) | join(', ') }}.
+
+    - name: Deploy the freshness script
+      ansible.builtin.copy:
+        src: ../scripts/pve-rrd-freshness.sh
+        dest: /usr/local/bin/pve-rrd-freshness
+        mode: '0755'
+        owner: root
+        group: root
+
+    - name: Create the freshness timer
+      ansible.builtin.copy:
+        content: |
+          [Unit]
+          Description=Report pvestatd RRD freshness to Zabbix
+
+          [Timer]
+          OnBootSec=3min
+          OnUnitActiveSec=2min
+          AccuracySec=10s
+
+          [Install]
+          WantedBy=timers.target
+        dest: /etc/systemd/system/pve-rrd-freshness.timer
+        owner: root
+        group: root
+        mode: '0644'
+      notify: systemd_daemon_reload
+
+    - name: Create the freshness service
+      ansible.builtin.copy:
+        content: |
+          [Unit]
+          Description=pvestatd RRD freshness check and Zabbix reporting
+          Documentation=file:///usr/local/bin/pve-rrd-freshness
+          After=rrdcached.service
+
+          [Service]
+          Type=oneshot
+          Environment="ZABBIX_SERVER={{ rrd_zabbix_server | default('10.0.5.9') }}"
+          Environment="ZABBIX_PORT=10051"
+          ExecStart=/usr/local/bin/pve-rrd-freshness
+          StandardOutput=journal
+          StandardError=journal
+        dest: /etc/systemd/system/pve-rrd-freshness.service
+        owner: root
+        group: root
+        mode: '0644'
+      notify: systemd_daemon_reload
+
+    - name: Flush handlers so systemd sees the new units
+      ansible.builtin.meta: flush_handlers
+
+    # Skipped under --check: the unit files are not written in a dry run.
+    - name: Enable and start the freshness timer
+      ansible.builtin.systemd_service:
+        name: pve-rrd-freshness.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode
+
+    # Runs the script directly, so it needs the same environment as the unit.
+    - name: Run an initial freshness check
+      # lint-check-mode: ignore (pushes a value to Zabbix; not for a dry run)
+      ansible.builtin.command: /usr/local/bin/pve-rrd-freshness
+      environment:
+        ZABBIX_SERVER: "{{ rrd_zabbix_server | default('10.0.5.9') }}"
+        ZABBIX_PORT: "10051"
+      register: rrd_check_result
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Show the initial result
+      ansible.builtin.debug:
+        msg: "{{ rrd_check_result.stderr_lines | default([]) }}"
+      when: not ansible_check_mode
