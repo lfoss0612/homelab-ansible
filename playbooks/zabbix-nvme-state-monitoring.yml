@@ -1,0 +1,296 @@
+---
+# Alert when an NVMe controller on a Proxmox node leaves the "live" state.
+#
+# Companion to zabbix-zfs-pool-health-monitoring.yml (pool state) and
+# pve-hang-recovery.yml. On 2026-12-05 pve hung twice because both of its NVMe
+# controllers stopped answering at once; the kernel marked them resetting, then dead,
+# and the pools were suspended. /sys/class/nvme/<ctrl>/state shows that directly and is
+# a memory-only read, so the agent can still report it while the pools are suspended
+# (until the agent itself blocks on disk).
+#
+# Fully native agent keys, no UserParameter and no host-side change:
+#   discovery rule  vfs.dir.get[/sys/class/nvme,,,sym,,0]   {#NVME} = nvme0, nvme1 ... 10m
+#   item proto      vfs.file.contents[/sys/class/nvme/{#NVME}/state]  1m
+#   trigger proto   "NVMe {#NVME} on <host> is not live"             (High)
+#   trigger proto   "NVMe {#NVME} state not collected on <host>"     (Average, nodata 15m)
+#
+# Same conventions as the ZFS play: get-then-create, no_log on every API call, no
+# notification objects (dashboard-only, like the rest).
+#
+# Usage:
+#   scripts/run-working-tree.sh playbooks/zabbix-nvme-state-monitoring.yml            # dry run
+#   scripts/run-working-tree.sh --apply playbooks/zabbix-nvme-state-monitoring.yml
+
+- name: Alert on NVMe controller state in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    # Vaulted in host_vars/zabbix.home.lan.yml, read via hostvars (see
+    # that file for why this isn't a plain group_vars/vars_files include).
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    # Single source of truth: the inventory group, not a list repeated here.
+    nvme_target_hosts: "{{ groups['proxmox_hosts'] | default([]) }}"
+
+    # /sys/class/nvme/nvmeN are symlinks, hence type "sym".
+    nvme_lld_key: "vfs.dir.get[/sys/class/nvme,,,sym,,0]"
+    # Zabbix's LLD macro {#NVME} starts with "{#", which Jinja reads as a
+    # comment opener. Every string that carries it is therefore !unsafe (never
+    # templated) and is only ever inserted whole or through replace(); never
+    # write {#NVME} in a plain string or in a task argument.
+    nvme_macro: !unsafe "{#NVME}"
+    nvme_state_key: !unsafe "vfs.file.contents[/sys/class/nvme/{#NVME}/state]"
+    nvme_proto_name: !unsafe "NVMe {#NVME}: controller state"
+    nvme_proto_description: !unsafe >-
+      Contents of /sys/class/nvme/{#NVME}/state: "live" when healthy; "resetting",
+      "connecting", "deleting" or "dead" while the kernel is recovering or has given up on
+      the controller. A memory-only sysfs read, so it keeps answering while ZFS is suspended.
+    nvme_trigger_search: !unsafe "NVMe {#NVME}"
+
+    # @HOST@ is replaced per host at create time.
+    nvme_trigger_defs:
+      - description: !unsafe "NVMe {#NVME} on @HOST@ is not live"
+        expression: !unsafe 'find(/@HOST@/vfs.file.contents[/sys/class/nvme/{#NVME}/state],,"regexp","^live$")=0'
+        priority: 4        # High: storage on this controller has stopped or is resetting
+        manual_close: 0
+        comments: >-
+          Controller state is {ITEM.LASTVALUE1}. On pve both P41 drives have dropped together
+          (2026-12-05), suspending rpool and vm_pool; expect the ZFS "not ONLINE" trigger and
+          a hung-task panic and reboot within ~6 minutes (playbooks/pve-hang-recovery.yml).
+          Kernel log: /var/log/netconsole/pve.log on pbs.
+      - description: !unsafe "NVMe {#NVME} state not collected on @HOST@"
+        expression: !unsafe "nodata(/@HOST@/vfs.file.contents[/sys/class/nvme/{#NVME}/state],15m)=1"
+        priority: 3        # Average
+        manual_close: 1
+        comments: >-
+          No controller state for 15 minutes: the agent is down, or the controller has
+          disappeared from /sys/class/nvme (removed after a failed reset).
+
+  tasks:
+    - name: Assert the inventory group exists
+      ansible.builtin.assert:
+        that: nvme_target_hosts | length > 0
+        fail_msg: "[proxmox_hosts] is empty or missing from the inventory."
+
+    - name: Look up the Zabbix hosts and their agent interfaces
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter: {host: "{{ nvme_target_hosts }}"}
+            selectInterfaces: ["interfaceid", "type", "main"]
+          id: 1
+      register: host_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        host_lookup.json.error is defined
+        or (host_lookup.json.result | default([]) | length) != (nvme_target_hosts | length)
+
+    - name: Build the host table
+      ansible.builtin.set_fact:
+        nvme_hosts: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in host_lookup.json.result -%}
+          {%- set ifs = h.interfaces | selectattr('type', 'eq', '1') | selectattr('main', 'eq', '1')
+                        | map(attribute='interfaceid') | list -%}
+          {%- set ns.l = ns.l + [{'host': h.host, 'hostid': h.hostid,
+                                  'interfaceid': ifs | first | default('')}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Assert every host has a main agent interface
+      ansible.builtin.assert:
+        that: nvme_hosts | selectattr('interfaceid', 'eq', '') | list | length == 0
+        fail_msg: "No main agent interface on: {{ nvme_hosts | selectattr('interfaceid', 'eq', '') | map(attribute='host') | list }}"
+
+    # ---- discovery rules -------------------------------------------------
+    - name: Look for existing NVMe discovery rules
+      ansible.builtin.uri: &lld_get
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: discoveryrule.get
+          params:
+            output: ["itemid", "hostid", "key_"]
+            hostids: "{{ nvme_hosts | map(attribute='hostid') | list }}"
+            filter: {key_: ["{{ nvme_lld_key }}"]}
+          id: 1
+      register: lld_lookup
+      check_mode: false
+      no_log: true
+      failed_when: lld_lookup.json.error is defined
+
+    - name: Create the NVMe discovery rule where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: discoveryrule.create
+          params:
+            hostid: "{{ item.hostid }}"
+            interfaceid: "{{ item.interfaceid }}"
+            name: "NVMe controller discovery"
+            key_: "{{ nvme_lld_key }}"
+            type: 0            # Zabbix agent (passive)
+            delay: "10m"
+            lifetime_type: 0   # delete lost resources after...
+            lifetime: "7d"
+            lld_macro_paths:
+              - {lld_macro: "{{ nvme_macro }}", path: "$.basename"}
+            description: >-
+              One row per NVMe controller: the entries under /sys/class/nvme.
+              Created by homelab-ansible playbooks/zabbix-nvme-state-monitoring.yml.
+          id: 1
+      loop: "{{ nvme_hosts }}"
+      loop_control: {label: "{{ item.host }}"}
+      register: lld_create
+      when: item.hostid not in (lld_lookup.json.result | map(attribute='hostid') | list)
+      no_log: true
+      changed_when: lld_create.json is defined and lld_create.json.result is defined
+      failed_when: lld_create.json is defined and lld_create.json.error is defined
+
+    - name: Re-read the discovery rules (for their ids)
+      ansible.builtin.uri: *lld_get
+      register: lld_lookup2
+      check_mode: false
+      no_log: true
+      failed_when: lld_lookup2.json.error is defined
+
+    - name: Attach the rule id to each host
+      ansible.builtin.set_fact:
+        nvme_rules: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in nvme_hosts -%}
+          {%- set r = lld_lookup2.json.result | selectattr('hostid', 'eq', h.hostid)
+                      | map(attribute='itemid') | list -%}
+          {%- if r -%}{%- set ns.l = ns.l + [h | combine({'ruleid': r | first})] -%}{%- endif -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    # ---- item prototypes ---------------------------------------------------
+    - name: Look for existing controller-state item prototypes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: itemprototype.get
+          params:
+            output: ["itemid", "hostid", "key_"]
+            discoveryids: "{{ nvme_rules | map(attribute='ruleid') | list }}"
+            filter: {key_: ["{{ nvme_state_key }}"]}
+          id: 1
+      register: proto_lookup
+      check_mode: false
+      no_log: true
+      when: nvme_rules | length > 0
+      failed_when: proto_lookup.json is defined and proto_lookup.json.error is defined
+
+    - name: Create the controller-state item prototype where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: itemprototype.create
+          params:
+            ruleid: "{{ item.ruleid }}"
+            hostid: "{{ item.hostid }}"
+            interfaceid: "{{ item.interfaceid }}"
+            name: "{{ nvme_proto_name }}"
+            key_: "{{ nvme_state_key }}"
+            type: 0            # Zabbix agent (passive)
+            value_type: 1      # character
+            delay: "1m"
+            history: "90d"
+            description: "{{ nvme_proto_description }}"
+            tags:
+              - {tag: "component", value: "nvme"}
+              - {tag: "nvme", value: "{{ nvme_macro }}"}
+          id: 1
+      loop: "{{ nvme_rules }}"
+      loop_control: {label: "{{ item.host }}"}
+      register: proto_create
+      when: item.hostid not in (proto_lookup.json.result | default([]) | map(attribute='hostid') | list)
+      no_log: true
+      changed_when: proto_create.json is defined and proto_create.json.result is defined
+      failed_when: proto_create.json is defined and proto_create.json.error is defined
+
+    # ---- trigger prototypes ------------------------------------------------
+    - name: Look for existing NVMe trigger prototypes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.get
+          params:
+            output: ["triggerid", "description"]
+            discoveryids: "{{ nvme_rules | map(attribute='ruleid') | list }}"
+            search: {description: "{{ nvme_trigger_search }}"}
+          id: 1
+      register: tproto_lookup
+      check_mode: false
+      no_log: true
+      when: nvme_rules | length > 0
+      failed_when: tproto_lookup.json is defined and tproto_lookup.json.error is defined
+
+    - name: Create the NVMe trigger prototypes where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.create
+          params:
+            description: "{{ item.1.description | replace('@HOST@', item.0.host) }}"
+            expression: "{{ item.1.expression | replace('@HOST@', item.0.host) }}"
+            priority: "{{ item.1.priority }}"
+            manual_close: "{{ item.1.manual_close }}"
+            comments: "{{ item.1.comments }}"
+            tags:
+              - {tag: "component", value: "nvme"}
+              - {tag: "nvme", value: "{{ nvme_macro }}"}
+          id: 1
+      loop: "{{ nvme_rules | product(nvme_trigger_defs) | list }}"
+      loop_control:
+        label: "{{ item.0.host }}: {{ item.1.description | replace('@HOST@', item.0.host) }}"
+      when: >-
+        (item.1.description | replace('@HOST@', item.0.host))
+        not in (tproto_lookup.json.result | default([]) | map(attribute='description') | list)
+      no_log: true
+      register: tproto_create
+      changed_when: tproto_create.json is defined and tproto_create.json.result is defined
+      failed_when: tproto_create.json is defined and tproto_create.json.error is defined
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "hosts: {{ nvme_hosts | map(attribute='host') | list }}"
+          - "discovery rules already present on: {{ nvme_hosts | selectattr('hostid', 'in', lld_lookup.json.result | map(attribute='hostid') | list) | map(attribute='host') | list }}"
+          - "item prototypes created: {{ proto_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | map(attribute='item.host') | list }}"
+          - "trigger prototypes created: {{ tproto_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | length }}"
