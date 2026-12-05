@@ -1,0 +1,363 @@
+---
+# Make pve recover by itself from a storage hang, and leave a trace of it off-box.
+#
+# Why (2026-12-05, two hangs in one day): both NVMe drives in pve (SK hynix P41) stop
+# answering at the same moment, fail controller reset and FLR, and are disabled by the
+# kernel. rpool and vm_pool are suspended, every process that touches disk blocks, and the
+# host sits there (corosync and the network stay up) until someone presses reset. The kernel
+# log of both hangs was captured by the netconsole stream to pve-ai; see the homelab-vault
+# incident note for the full analysis. This play does NOT fix the cause; it bounds the outage
+# to a few minutes and makes sure the next one is recorded.
+#
+# What it changes (all persistent, all reversible, no reboot):
+#   pbs   netconsole-rx.service: UDP 6666 receiver, only pve's IP allowed (IPAddressAllow=,
+#         pbs runs no firewall), writes /var/log/netconsole/pve.log with wall-clock stamps;
+#         logrotate weekly, 8 kept.
+#   pve   a. netconsole.service sends the kernel log to BOTH pve-ai (existing receiver,
+#            pve-netconsole-rx.service -> /var/log/pve-netconsole.log, same ports as before)
+#            and pbs. It replaces the hand-made netconsole-pve-ai.service, which is disabled
+#            and left in place. netconsole must sit on vmbr0: the kernel refuses a bridge
+#            port (enp7s0). Side effect, already true before: a VM NIC with firewall=1 cannot
+#            join vmbr0 (fwpr veth has no netpoll), see homelab-vault VMs/vscode.md.
+#         b. /etc/sysctl.d/90-hang-recovery.conf: panic on hung task (300 s), soft and hard
+#            lockup and oops; kernel.panic=30 reboots 30 s after a panic. In both captured
+#            hangs the hung-task detector fired at 122 s, so this would have rebooted pve
+#            about 6 minutes in instead of waiting 1-1.5 h for a manual reset. The NFS mount
+#            (template) is soft, and no hung-task report appeared outside the two NVMe
+#            events in 10 days of netconsole log.
+#         c. Hardware watchdog: sp5100_tco (AMD FCH TCO) loaded via modules-load.d, and
+#            systemd pets it (RuntimeWatchdogSec=30s, RebootWatchdogSec=10min). It catches a
+#            hard freeze, or a panic whose reboot itself hangs. The Proxmox kernel package
+#            blacklists sp5100_tco only for alias autoload; explicit loading still works.
+#            CONFLICT: Proxmox HA's watchdog-mux wants /dev/watchdog for itself. HA is unused
+#            on this cluster today (no /etc/pve/ha/resources.cfg); enabling HA later means
+#            removing the system.conf.d drop-in first. If the module loads but exposes no
+#            /dev/watchdog0, the systemd part is skipped and reported.
+#
+# Reverting:
+#   pve  systemctl disable --now netconsole.service; systemctl enable --now netconsole-pve-ai.service
+#        rm /etc/sysctl.d/90-hang-recovery.conf && sysctl --system
+#        rm /etc/systemd/system.conf.d/90-hw-watchdog.conf && systemctl daemon-reexec
+#        rm /etc/modules-load.d/sp5100_tco.conf   (module unloads at next boot)
+#   pbs  systemctl disable --now netconsole-rx.service
+#
+# Usage:
+#   scripts/run-working-tree.sh playbooks/pve-hang-recovery.yml            # dry run
+#   scripts/run-working-tree.sh --apply playbooks/pve-hang-recovery.yml
+#
+# Fact gathering is off and pve gets no apt, smartctl, nvme or zpool calls: heavy or
+# device-touching I/O on pve is what we are trying not to provoke.
+
+- name: netconsole receiver on pbs
+  hosts: pbs.home.lan
+  gather_facts: false
+  become: true
+
+  vars:
+    netconsole_port: 6666
+    netconsole_senders: ["10.0.5.4"]   # pve
+
+  handlers:
+    - name: restart netconsole-rx
+      ansible.builtin.systemd_service:
+        name: netconsole-rx.service
+        state: restarted
+        daemon_reload: true
+      when: not ansible_check_mode
+
+  tasks:
+    - name: Deploy the receiver
+      ansible.builtin.copy:
+        src: ../scripts/netconsole-rx.py
+        dest: /usr/local/bin/netconsole-rx
+        owner: root
+        group: root
+        mode: "0755"
+      notify: restart netconsole-rx
+
+    - name: Unit for the receiver
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/netconsole-rx.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          [Unit]
+          Description=Receive pve's kernel log over netconsole (UDP {{ netconsole_port }})
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          ExecStart=/usr/local/bin/netconsole-rx {{ netconsole_port }} /var/log/netconsole/pve.log {{ netconsole_senders | join(' ') }}
+          User=nobody
+          Group=nogroup
+          LogsDirectory=netconsole
+          LogsDirectoryMode=0750
+          Restart=always
+          RestartSec=2
+          # Only the senders may reach the socket: pbs has no host firewall.
+          IPAddressDeny=any
+          IPAddressAllow={{ netconsole_senders | join(' ') }}
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          ProtectHome=yes
+          PrivateTmp=yes
+          PrivateDevices=yes
+          ProtectKernelTunables=yes
+          ProtectKernelModules=yes
+          ProtectControlGroups=yes
+          RestrictAddressFamilies=AF_INET
+          MemoryMax=64M
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart netconsole-rx
+
+    - name: Rotate the capture
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/netconsole-rx
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          # copytruncate is safe: the receiver writes with O_APPEND.
+          /var/log/netconsole/*.log {
+              weekly
+              rotate 8
+              compress
+              delaycompress
+              missingok
+              notifempty
+              copytruncate
+          }
+
+    - name: Enable and start the receiver
+      ansible.builtin.systemd_service:
+        name: netconsole-rx.service
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode
+
+- name: Self-recovery and off-box kernel log on pve
+  hosts: pve.home.lan
+  gather_facts: false
+  become: true
+
+  vars:
+    # Order matters only for readability; the pve-ai target keeps the exact ports the
+    # existing receiver there already sees.
+    netconsole_targets:
+      - "6665@10.0.5.4/vmbr0,6666@10.0.5.3/"   # pve-ai, pve-netconsole-rx.service
+      - "6667@10.0.5.4/vmbr0,6666@10.0.5.5/"   # pbs, netconsole-rx.service
+    hang_sysctls:
+      kernel.hung_task_panic: 1
+      kernel.hung_task_timeout_secs: 300
+      kernel.softlockup_panic: 1
+      kernel.hardlockup_panic: 1
+      kernel.panic_on_oops: 1
+      kernel.panic: 30
+
+  handlers:
+    - name: systemd daemon-reexec
+      ansible.builtin.command: systemctl daemon-reexec
+      changed_when: true
+
+  tasks:
+    # ---- a. netconsole -------------------------------------------------------
+    - name: netconsole unit with both targets
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/netconsole.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          # Replaces the hand-made netconsole-pve-ai.service (disabled, kept for reference).
+          [Unit]
+          Description=Send the kernel log to pve-ai and pbs via netconsole
+          After=network-online.target
+          Wants=network-online.target
+          Conflicts=netconsole-pve-ai.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/sbin/modprobe netconsole "netconsole={{ netconsole_targets | join(';') }}"
+          ExecStop=/sbin/rmmod netconsole
+
+          [Install]
+          WantedBy=multi-user.target
+      register: netconsole_unit
+
+    - name: Stop and disable the old single-target unit
+      ansible.builtin.systemd_service:
+        name: netconsole-pve-ai.service
+        enabled: false
+        state: stopped
+      when: not ansible_check_mode
+
+    # restarted, not started: a changed target list needs the module reloaded.
+    - name: Enable and (re)start netconsole
+      ansible.builtin.systemd_service:
+        name: netconsole.service
+        enabled: true
+        state: "{{ 'restarted' if netconsole_unit.changed else 'started' }}"
+        daemon_reload: true
+      when: not ansible_check_mode
+
+    # ---- b. panic on hang ---------------------------------------------------
+    - name: Hang and lockup panic sysctls
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-hang-recovery.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          # Reboot instead of hanging forever when storage stops answering (2026-12-05 hangs).
+          # kernel.panic=30 is also set in 99-panic-reboot.conf; repeated here so this file
+          # stands on its own.
+          {% for k, v in hang_sysctls.items() %}
+          {{ k }} = {{ v }}
+          {% endfor %}
+      register: sysctl_file
+
+    - name: Load the sysctl file
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-hang-recovery.conf
+      when: sysctl_file.changed and not ansible_check_mode
+      changed_when: true
+
+    # ---- c. hardware watchdog ----------------------------------------------
+    - name: Check that Proxmox HA is unused and watchdog-mux idle
+      ansible.builtin.shell: |
+        set -u
+        ha=absent; [ -s /etc/pve/ha/resources.cfg ] && ha=present
+        mux=$(systemctl is-active watchdog-mux.service || true)
+        echo "ha=$ha mux=$mux"
+      args: {executable: /bin/bash}
+      register: ha_check
+      check_mode: false
+      changed_when: false
+
+    - name: Refuse the watchdog if HA is in use
+      ansible.builtin.assert:
+        that: ha_check.stdout == 'ha=absent mux=inactive'
+        fail_msg: >-
+          {{ ha_check.stdout }}: Proxmox HA owns the watchdog through watchdog-mux. Leave the
+          hardware watchdog to HA and drop part c of this play.
+
+    - name: Load sp5100_tco at boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/sp5100_tco.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          # AMD FCH hardware watchdog, petted by systemd (system.conf.d/90-hw-watchdog.conf).
+          # Conflicts with Proxmox HA (watchdog-mux); remove both files before enabling HA.
+          sp5100_tco
+
+    - name: Load sp5100_tco now
+      ansible.builtin.command: modprobe sp5100_tco
+      register: tco_load
+      when: not ansible_check_mode
+      changed_when: false
+      failed_when: false
+
+    - name: Look for the watchdog device
+      ansible.builtin.shell: |
+        set -u
+        ls /dev/watchdog0 >/dev/null 2>&1 && echo present || echo missing
+        wdctl /dev/watchdog0 2>&1 | head -12 || true
+      args: {executable: /bin/bash}
+      register: wd_dev
+      check_mode: false
+      changed_when: false
+
+    - name: Drop-in directory for the system manager
+      ansible.builtin.file:
+        path: /etc/systemd/system.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: wd_dev.stdout_lines[0] == 'present'
+
+    - name: systemd drives the hardware watchdog
+      ansible.builtin.copy:
+        dest: /etc/systemd/system.conf.d/90-hw-watchdog.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          # PID 1 pets /dev/watchdog0 (sp5100_tco). If it stops for 30 s the board resets.
+          # Conflicts with Proxmox HA (watchdog-mux); remove this file before enabling HA.
+          [Manager]
+          RuntimeWatchdogSec=30s
+          RebootWatchdogSec=10min
+      when: wd_dev.stdout_lines[0] == 'present'
+      notify: systemd daemon-reexec
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    # ---- verify ----------------------------------------------------------------
+    - name: Read back the live values
+      ansible.builtin.shell: |
+        set -u
+        for k in {{ hang_sysctls.keys() | join(' ') }}; do echo "$k=$(sysctl -n $k)"; done
+        echo "netconsole.service=$(systemctl is-active netconsole.service)"
+        echo "netconsole-pve-ai.service=$(systemctl is-enabled netconsole-pve-ai.service 2>&1)"
+        journalctl -k -b --no-pager -o cat | grep -E 'netconsole: (network logging started|remote IPv4)' | tail -3
+        echo "watchdog: $(systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec -p WatchdogDevice | paste -sd' ')"
+        cat /sys/class/watchdog/watchdog0/identity /sys/class/watchdog/watchdog0/state /sys/class/watchdog/watchdog0/timeout 2>/dev/null | paste -sd' '
+      args: {executable: /bin/bash}
+      register: readback
+      check_mode: false
+      changed_when: false
+
+    - name: Pick a unique test marker
+      ansible.builtin.set_fact:
+        nc_marker: "netconsole test {{ lookup('pipe', 'date +%Y%m%dT%H%M%S') }}"
+
+    - name: Send a test line through netconsole
+      ansible.builtin.shell: echo "<4>{{ nc_marker }}" > /dev/kmsg
+      register: kmsg_test
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Report pve
+      ansible.builtin.debug:
+        msg:
+          - "{{ readback.stdout_lines }}"
+          - "sp5100_tco load: rc={{ tco_load.rc | default('skipped') }} {{ tco_load.stderr | default('') }}"
+          - "watchdog device: {{ wd_dev.stdout_lines }}"
+          - "test line: {{ kmsg_test.cmd | default('not sent (check mode)') }}"
+
+- name: Verify the test line arrived on both receivers
+  hosts: pbs.home.lan,pve-ai.home.lan
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Wait for the test line
+      ansible.builtin.shell: |
+        f={{ '/var/log/netconsole/pve.log' if inventory_hostname == 'pbs.home.lan' else '/var/log/pve-netconsole.log' }}
+        for i in $(seq 1 15); do
+          line=$(grep -aF '{{ hostvars['pve.home.lan'].nc_marker }}' "$f" 2>/dev/null | tail -1)
+          [ -n "$line" ] && { echo "$line"; exit 0; }
+          sleep 1
+        done
+        echo "no test line in $f"; exit 1
+      args: {executable: /bin/bash}
+      register: arrived
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Show
+      ansible.builtin.debug:
+        msg: "{{ arrived.stdout | default('check mode') }}"
