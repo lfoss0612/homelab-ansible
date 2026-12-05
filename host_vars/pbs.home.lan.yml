@@ -28,3 +28,15 @@ smart_selftest_disks:
   - id: usb-TerraMas_TDAS_WD-BC0P5TTJ-0:0     # WD100EFGX, previously sdd
     schedule: "(S/../../3/12|L/../2[2-8]/2/04)"           # long: 4th Tuesday
 
+
+# PBS garbage-collection schedule per datastore, applied by
+# playbooks/pbs-gc-schedule.yml (gc-schedule only; retention, prune and verify
+# jobs are untouched). Before 2026-12-05 none of the three had a gc-schedule and
+# GC had never run, so pruned chunks were never freed. Weekly on Thursday,
+# staggered, to stay clear of: vzdump 01:00-~04:00, prune/verify 03:00-03:31,
+# ZFS TRIM/scrub (1st/2nd Sunday 00:24), SMART long tests (Tuesday ~04:04) and
+# short tests (Wednesday ~12:04). PBS's default 24h5m GC safety margin is kept.
+pbs_gc_schedules:
+  host_backups: "thu 05:00"     # ~65G
+  vm_backups: "thu 05:45"       # ~2.2T, largest
+  photo_backups: "thu 06:30"    # ~464G

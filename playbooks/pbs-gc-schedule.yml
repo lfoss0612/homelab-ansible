@@ -1,0 +1,67 @@
+---
+# Set the garbage-collection schedule on Proxmox Backup Server datastores.
+#
+# Usage (from the control node):
+#   ansible-playbook playbooks/pbs-gc-schedule.yml --check --diff
+#   ansible-playbook playbooks/pbs-gc-schedule.yml
+#
+# Driven by `pbs_gc_schedules` in host_vars: a map of datastore name -> PBS
+# calendar event (e.g. "thu 05:00"). Only the gc-schedule property is touched,
+# through `proxmox-backup-manager datastore update`, so PBS writes
+# /etc/proxmox-backup/datastore.cfg itself (with its own locking) rather than
+# Ansible editing the file. Datastores not in the map are left alone. This
+# play never starts a GC run.
+
+- name: PBS garbage-collection schedule
+  hosts: pbs.home.lan
+  become: true
+
+  tasks:
+    - name: Read current datastore config
+      ansible.builtin.command:
+        argv: [proxmox-backup-manager, datastore, show, "{{ item.key }}", --output-format, json]
+      loop: "{{ pbs_gc_schedules | dict2items }}"
+      register: pbs_gc_current
+      changed_when: false
+      check_mode: false
+
+    - name: Compute which datastores need a new gc-schedule
+      ansible.builtin.set_fact:
+        pbs_gc_todo: >-
+          {{ pbs_gc_todo | default([]) + [{'store': r.item.key,
+                                          'before': (r.stdout | from_json).get('gc-schedule', '(none)'),
+                                          'after': r.item.value}] }}
+      loop: "{{ pbs_gc_current.results }}"
+      loop_control:
+        loop_var: r
+        label: "{{ r.item.key }}"
+      when: (r.stdout | from_json).get('gc-schedule') != r.item.value
+
+    - name: Show planned gc-schedule changes
+      ansible.builtin.debug:
+        msg: "{{ item.store }}: gc-schedule {{ item.before }} -> {{ item.after }}"
+      loop: "{{ pbs_gc_todo | default([]) }}"
+      changed_when: true
+
+    - name: Set gc-schedule
+      ansible.builtin.command:
+        argv: [proxmox-backup-manager, datastore, update, "{{ item.store }}", --gc-schedule, "{{ item.after }}"]
+      loop: "{{ pbs_gc_todo | default([]) }}"
+      loop_control:
+        label: "{{ item.store }}"
+      changed_when: true
+
+    - name: Read back gc-schedule
+      ansible.builtin.command:
+        argv: [proxmox-backup-manager, datastore, show, "{{ item.key }}", --output-format, json]
+      loop: "{{ pbs_gc_schedules | dict2items }}"
+      register: pbs_gc_after
+      changed_when: false
+      check_mode: false
+
+    - name: Report gc-schedule now in effect
+      ansible.builtin.debug:
+        msg: >-
+          {{ pbs_gc_after.results | map(attribute='stdout') | map('from_json')
+             | map('dict2items') | map('selectattr', 'key', 'in', ['name', 'gc-schedule'])
+             | map('items2dict') | list }}
