@@ -12,3 +12,19 @@
 # and its safety gate.
 openclaw_resolved_standardize: true
 
+# SMART self-test schedule for the backup10tb mirror (both halves sit in the
+# TerraMas TDAS USB enclosure, ASMedia 174c:235c bridge, so -d sat is required).
+# Applied by playbooks/smart-selftest-schedule.yml. Rationale (agreed 2026-12-04):
+#   - nightly busy window is ~01:00-04:00 (PVE vzdump to PBS, then PBS prune
+#     and verify at 03:00-03:31), ZFS TRIM is the 1st Sunday, scrub the 2nd;
+#   - extended tests take ~16-20h+ over USB, so they start at 04:30 on a
+#     Tuesday and are staggered a week apart so both mirror halves are never
+#     under a long test at the same time;
+#   - short tests weekly, Wednesday noon.
+# smartd regex fields are T/MM/DD/d/HH (d: 1=Mon .. 7=Sun).
+smart_selftest_disks:
+  - id: usb-TerraMas_TDAS_VH0SA7DM-0:0        # WD101EFBX, previously sde
+    schedule: "(S/../../3/12|L/../(1[5-9]|2[01])/2/04)"   # long: 3rd Tuesday
+  - id: usb-TerraMas_TDAS_WD-BC0P5TTJ-0:0     # WD100EFGX, previously sdd
+    schedule: "(S/../../3/12|L/../2[2-8]/2/04)"           # long: 4th Tuesday
+
