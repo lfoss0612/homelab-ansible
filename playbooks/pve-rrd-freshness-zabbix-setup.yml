@@ -1,0 +1,225 @@
+---
+# Create the server-side Zabbix objects that pvestatd RRD freshness monitoring pushes
+# into: one trapper item and two triggers per Proxmox node.
+#
+# Counterpart to playbooks/pve-rrd-freshness-monitor.yml, which installs the timer that
+# feeds these. Run THIS one first: a trapper value pushed before the item exists is
+# accepted by the server and silently discarded.
+#
+# Usage:
+#   scripts/run-working-tree.sh playbooks/pve-rrd-freshness-zabbix-setup.yml            # dry run
+#   scripts/run-working-tree.sh --apply playbooks/pve-rrd-freshness-zabbix-setup.yml
+#
+# Idempotent: every object is looked up before it is created.
+#
+# Trigger design (same two failure modes as oom-kill-monitor-zabbix-setup.yml):
+#   - "RRD data stale"      min(age,6m)>600   pvestatd or rrdcached has stopped updating
+#                                             this node's graphs. Healthy age is under
+#                                             ~70s (measured 2026-12-05). min() over three
+#                                             2-minute samples ignores a single slow run.
+#                                             Clears by itself once updates resume.
+#   - "stopped reporting"   nodata(...,30m)   the timer itself is dead. A dead timer sends
+#                                             nothing, which only nodata() can see. 30m
+#                                             rides out a hypervisor reboot.
+
+- name: Create the pvestatd RRD freshness trapper item and triggers in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    # Vaulted in host_vars/zabbix.home.lan.yml, read via hostvars.
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    # Single source of truth: the same group the node-side playbook targets.
+    rrd_target_hosts: "{{ groups['proxmox_hosts'] | default([]) }}"
+
+    rrd_age_key: "pve.rrd.node.age"
+    rrd_stale_seconds: 600
+    nodata_window: "30m"
+
+  tasks:
+    - name: Assert the inventory group exists
+      ansible.builtin.assert:
+        that: rrd_target_hosts | length > 0
+        fail_msg: "[proxmox_hosts] is empty or missing from the inventory."
+
+    - name: Look up the Zabbix hosts
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host", "monitored_by", "proxyid"]
+            filter:
+              host: "{{ rrd_target_hosts }}"
+            selectItems: ["key_"]
+          id: 1
+      register: rrd_host_lookup
+      check_mode: false
+      failed_when: rrd_host_lookup.json.error is defined
+
+    - name: Warn about target hosts with no matching Zabbix host
+      ansible.builtin.debug:
+        msg: >-
+          NOT IN ZABBIX (skipped): {{ rrd_target_hosts
+          | difference(rrd_host_lookup.json.result | map(attribute='host') | list) }}
+      when: >-
+        rrd_target_hosts
+        | difference(rrd_host_lookup.json.result | map(attribute='host') | list)
+        | length > 0
+
+    # A proxy-monitored host refuses trapper data sent to the server directly (see
+    # oom-kill-monitor.yml). None of the Proxmox nodes are today; fail if that changes.
+    - name: Fail if any target host is monitored through a proxy
+      ansible.builtin.assert:
+        that: (item.monitored_by | default('0') | string) == '0'
+        fail_msg: >-
+          {{ item.host }} is monitored by a Zabbix proxy. Set rrd_zabbix_server in its
+          host_vars to the proxy address before deploying the monitor.
+      loop: "{{ rrd_host_lookup.json.result }}"
+      loop_control:
+        label: "{{ item.host }}"
+
+    - name: Create the age item where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: item.create
+          params:
+            hostid: "{{ item.hostid }}"
+            name: "pvestatd: RRD data age"
+            key_: "{{ rrd_age_key }}"
+            type: 2            # 2 = Zabbix trapper
+            value_type: 3      # 3 = Numeric (unsigned)
+            units: "s"
+            history: "90d"
+            trends: "400d"
+            description: >-
+              Pushed every 2 minutes by pve-rrd-freshness.timer. Seconds since this
+              node's own RRD file (/var/lib/rrdcached/db/pve-node-9.0/<node>) was last
+              updated, asked from rrdcached over its socket. Healthy is under ~70s. A
+              growing value means pvestatd or rrdcached has hung and the Proxmox graphs
+              have flatlined. See scripts/pve-rrd-freshness.sh.
+          id: 1
+      register: rrd_item_create
+      loop: "{{ rrd_host_lookup.json.result }}"
+      loop_control:
+        label: "{{ item.host }}"
+      when: rrd_age_key not in (item['items'] | map(attribute='key_') | list)
+      failed_when: rrd_item_create.json.error is defined
+      changed_when: rrd_item_create.json.result is defined
+
+    - name: Check which RRD triggers already exist
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: trigger.get
+          params:
+            output: ["triggerid", "description"]
+            hostids: "{{ rrd_host_lookup.json.result | map(attribute='hostid') | list }}"
+            search:
+              description: "RRD"
+          id: 1
+      register: rrd_trigger_lookup
+      check_mode: false
+      failed_when: rrd_trigger_lookup.json.error is defined
+
+    # In --check the item was not created, so trigger.create would fail on a missing
+    # item; the uri task is skipped in check mode anyway (it has no check_mode: false).
+    - name: Create the per-host triggers
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params:
+            description: "{{ item.1.description | replace('@HOST@', item.0.host) }}"
+            expression: "{{ item.1.expression | replace('@HOST@', item.0.host) }}"
+            priority: "{{ item.1.priority }}"
+            manual_close: "{{ item.1.manual_close | default(0) }}"
+            comments: "{{ item.1.comments }}"
+          id: 1
+      register: rrd_trigger_create
+      loop: "{{ rrd_host_lookup.json.result | product(rrd_trigger_defs) | list }}"
+      loop_control:
+        label: "{{ item.0.host }}: {{ item.1.description | replace('@HOST@', item.0.host) }}"
+      vars:
+        rrd_trigger_defs:
+          - description: "pvestatd RRD data stale on @HOST@"
+            expression: "min(/@HOST@/{{ rrd_age_key }},6m)>{{ rrd_stale_seconds }}"
+            priority: 4          # High
+            comments: >-
+              This node's RRD data has not updated for over {{ rrd_stale_seconds }}s, so
+              the Proxmox graphs have flatlined. Check `systemctl status pvestatd
+              rrdcached` and `journalctl -u pvestatd -u rrdcached` on the node;
+              `systemctl restart pvestatd` usually clears a hung pvestatd. Clears by
+              itself once updates resume.
+          - description: "pvestatd RRD freshness monitoring on @HOST@ has stopped reporting"
+            expression: "nodata(/@HOST@/{{ rrd_age_key }},{{ nodata_window }})=1"
+            priority: 3          # Average
+            manual_close: 1
+            comments: >-
+              No value in {{ nodata_window }}. Check pve-rrd-freshness.timer on the node
+              and `journalctl -u pve-rrd-freshness.service`. The script sends nothing
+              when it cannot read the RRD at all, so this can also mean the RRD file is
+              gone (PVE layout change).
+      when: >-
+        (item.1.description | replace('@HOST@', item.0.host))
+        not in (rrd_trigger_lookup.json.result | map(attribute='description') | list)
+      failed_when: rrd_trigger_create.json.error is defined
+      changed_when: rrd_trigger_create.json.result is defined
+
+    # Read-only, so it also runs in --check: shows whether the nodes are pushing.
+    - name: Read the current values
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: item.get
+          params:
+            output: ["lastvalue", "lastclock"]
+            hostids: "{{ rrd_host_lookup.json.result | map(attribute='hostid') | list }}"
+            filter:
+              key_: "{{ rrd_age_key }}"
+            selectHosts: ["host"]
+            selectTriggers: ["description", "value"]
+          id: 1
+      register: rrd_values
+      check_mode: false
+      failed_when: rrd_values.json.error is defined
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: >-
+          Configured {{ rrd_host_lookup.json.result | length }} of
+          {{ rrd_target_hosts | length }} Proxmox host(s).
+          Current: {{ rrd_values.json.result | map(attribute='hosts') | map('first')
+          | map(attribute='host') | zip(rrd_values.json.result | map(attribute='lastvalue'),
+          rrd_values.json.result | map(attribute='triggers') | map('length')) | list }}
+          (host, age in s, triggers). Age "0" with no data means the nodes are not
+          pushing yet: run playbooks/pve-rrd-freshness-monitor.yml.
