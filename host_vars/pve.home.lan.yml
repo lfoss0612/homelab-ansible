@@ -67,6 +67,8 @@ proxmox_qm_config:
   - vmid: 109   # vscode
     settings:
       balloon: 2048   # memory 4096
+      onboot: 1       # start with the host; was off, so it stayed down after
+                      # the 2026-12-05 pve reboots until started by hand
   - vmid: 111   # openclaw
     settings:
       balloon: 3072   # memory 8192, RSS was ~2G -- real slack here
