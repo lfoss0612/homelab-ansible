@@ -1,0 +1,267 @@
+---
+# PBS: alert on a storage I/O stall, and on PBS's own RRD statistics going stale.
+#
+# homelab-vault TODO.md, Hardening > "Zabbix triggers ... Still open: PBS load
+# average; pvestatd RRD freshness watchdog".
+#
+# What already existed (checked 2026-12-05), and why this play adds no plain
+# "PBS load average" trigger:
+#   * pbs.home.lan inherits "Linux: Load average is too high" from the Linux
+#     agent template: min(load avg1,5m)/cpu.num > {$LOAD_AVG_PER_CPU.MAX.WARN}
+#     (1.5, template default), Average. It fired on both real PBS incidents in
+#     the last 90 days (2026-10-23, open 29h; 2026-11-27, open 49h) and on
+#     nothing else but one 3-minute blip on 2026-09-22. A second per-CPU load
+#     trigger would only duplicate it.
+#   * pvestatd RRD freshness on pve / pve-ai / pve-router is done:
+#     playbooks/pve-rrd-freshness-*.yml (PR #10), trapper pve.rrd.node.age.
+#     On PVE 9 /var/lib/rrdcached/db/pve-node-9.0 is root:root 0750, so the
+#     agent cannot stat it and a vfs.file.time item there would be NOTSUPPORTED.
+#
+# What this play adds, all on pbs.home.lan, all from native agent keys:
+#
+#   1. "PBS I/O stall" (High). Both PBS incidents had the same shape: load
+#      23-28 on 4 CPUs with iowait 80-100% for over a day (hung disk I/O, the
+#      2026-11-27 one was the SUSPENDED backup10tb pool). Healthy since
+#      2026-11-29: per-CPU avg5 load peaks at 0.99 (nightly 01:00-05:00 jobs
+#      reach 0.6-0.8), iowait 1-minute samples peak at 49.5%, p99 38.9%. The
+#      expression needs BOTH avg iowait > 70% and avg load > 3 per CPU over
+#      30 minutes, so a busy verify job (load ~2-4 raw, iowait ~30-40%) cannot
+#      fire it, and it reaches High, which the plain load trigger does not.
+#      Uses the template's existing items, so no new item.
+#
+#   2. PBS RRD freshness. proxmox-backup-proxy appends every stats sample to
+#      /var/lib/proxmox-backup/rrdb/rrd.journal (mtime seen 0-4s old) and
+#      flushes the per-metric files such as rrdb/host/cpu every minute or two
+#      (seen 54s and 71s old). Both are backup:backup 0644 under 0755
+#      directories and the zabbix user can stat them (checked with
+#      scripts/probes/pbs-rrdb-freshness.sh), so plain vfs.file.time items work
+#      here, unlike on PVE.
+#        - journal stale > 10m  (Average): the proxy has stopped recording stats
+#        - host/cpu stale > 30m (Warning): the journal is written but host/cpu
+#          is not flushed. This is the closest file-level symptom of the
+#          2026-12-04 "time in past" corruption (PR #11). Loose threshold
+#          because the flush interval was only sampled twice.
+#        - journal item no data 30m (Warning): agent or item broken.
+#
+# Conventions as in the other *-zabbix-*.yml plays: get-then-create (the token is
+# refused delete, so a bad run is fixed forward), no_log on every API call, and
+# objects found by key / description, never by hardcoded id. In --check every
+# create is skipped (uri has no check mode); the lookups still run.
+#
+# Usage:
+#   scripts/run-working-tree.sh playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml            # dry run
+#   scripts/run-working-tree.sh --apply playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml
+
+- name: Alert on PBS I/O stalls and stale PBS RRD statistics in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    # Vaulted in host_vars/zabbix.home.lan.yml, read via hostvars.
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    pbs_zabbix_host: "pbs.home.lan"
+
+    pbs_journal_key: "vfs.file.time[/var/lib/proxmox-backup/rrdb/rrd.journal,modify]"
+    pbs_cpu_rrd_key: "vfs.file.time[/var/lib/proxmox-backup/rrdb/host/cpu,modify]"
+
+    pbs_item_defs:
+      - key: "{{ pbs_journal_key }}"
+        name: "PBS RRD: rrd.journal last modified"
+        description: >-
+          mtime of /var/lib/proxmox-backup/rrdb/rrd.journal. proxmox-backup-proxy
+          appends every stats sample to it, so a healthy value is seconds old.
+          Created by homelab-ansible playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml.
+      - key: "{{ pbs_cpu_rrd_key }}"
+        name: "PBS RRD: host/cpu last modified"
+        description: >-
+          mtime of /var/lib/proxmox-backup/rrdb/host/cpu, rewritten when the
+          proxy flushes the journal (every minute or two). Stops moving if the
+          file is corrupt (2026-12-04 "time in past", homelab-vault Incidents).
+          Created by homelab-ansible playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml.
+
+    # @HOST@ is replaced at create time.
+    pbs_trigger_defs:
+      - description: "PBS I/O stall on @HOST@ (iowait over 70% and load over 3 per CPU for 30m)"
+        expression: >-
+          avg(/@HOST@/system.cpu.util[,iowait],30m)>70
+          and avg(/@HOST@/system.cpu.load[all,avg5],30m)/last(/@HOST@/system.cpu.num)>3
+        recovery_expression: "avg(/@HOST@/system.cpu.util[,iowait],15m)<40"
+        priority: 4        # High
+        manual_close: 0
+        comments: >-
+          Disk I/O on PBS is hung: processes are stuck waiting on storage. Both
+          past cases (2026-10-23, 2026-11-27) lasted over a day. Check `zpool
+          status -v` (backup10tb SUSPENDED = USB enclosure or power), `dmesg -T
+          | tail`, and the disks in `lsblk`. Normal nightly backup/verify stays
+          under 1 load per CPU and 50% iowait. Clears once iowait averages
+          under 40% for 15 minutes.
+      - description: "PBS RRD statistics stale on @HOST@ (rrd.journal not written for 10m)"
+        expression: "now()-last(/@HOST@/{{ pbs_journal_key }})>600"
+        priority: 3        # Average
+        manual_close: 0
+        comments: >-
+          proxmox-backup-proxy has stopped recording host and datastore
+          statistics, so the PBS dashboard graphs have flatlined. Check
+          `systemctl status proxmox-backup-proxy` and `journalctl -u
+          proxmox-backup-proxy`. Clears by itself once the journal moves again.
+      - description: "PBS RRD host/cpu not flushed on @HOST@ for 30m"
+        expression: "now()-last(/@HOST@/{{ pbs_cpu_rrd_key }})>1800"
+        priority: 2        # Warning
+        manual_close: 0
+        comments: >-
+          The RRD journal is being written but rrdb/host/cpu is not updated.
+          Run probe pbs-rrd-last-update (scripts/probes) to look for a
+          last_update in the future, as on 2026-12-04; the fix then was to move
+          the corrupt file aside and restart proxmox-backup-proxy.
+      - description: "PBS RRD freshness monitoring on @HOST@ has stopped reporting"
+        expression: "nodata(/@HOST@/{{ pbs_journal_key }},30m)=1"
+        priority: 2        # Warning
+        manual_close: 1
+        comments: >-
+          No value for the rrd.journal mtime in 30 minutes: the agent is down
+          or the file is gone (PBS layout change). Check `systemctl status
+          zabbix-agent2` and `ls -la /var/lib/proxmox-backup/rrdb` on PBS.
+
+  tasks:
+    - name: Assert the PBS host is in the inventory
+      ansible.builtin.assert:
+        that: pbs_zabbix_host in groups['all']
+        fail_msg: "{{ pbs_zabbix_host }} is not in the inventory."
+
+    - name: Look up the PBS Zabbix host, its agent interface and items
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter: {host: ["{{ pbs_zabbix_host }}"]}
+            selectInterfaces: ["interfaceid", "type", "main"]
+            selectItems: ["key_"]
+          id: 1
+      register: pbs_host_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        pbs_host_lookup.json.error is defined
+        or (pbs_host_lookup.json.result | default([]) | length) != 1
+
+    - name: Pick out the host id, agent interface and item keys
+      ansible.builtin.set_fact:
+        pbs_hostid: "{{ pbs_host_lookup.json.result[0].hostid }}"
+        pbs_interfaceid: >-
+          {{ pbs_host_lookup.json.result[0].interfaces | selectattr('type', 'eq', '1')
+          | selectattr('main', 'eq', '1') | map(attribute='interfaceid') | first | default('') }}
+        pbs_item_keys: "{{ pbs_host_lookup.json.result[0]['items'] | map(attribute='key_') | list }}"
+
+    - name: Assert PBS has a main agent interface and the template items the I/O trigger uses
+      ansible.builtin.assert:
+        that:
+          - pbs_interfaceid | length > 0
+          - "'system.cpu.util[,iowait]' in pbs_item_keys"
+          - "'system.cpu.load[all,avg5]' in pbs_item_keys"
+          - "'system.cpu.num' in pbs_item_keys"
+        fail_msg: "PBS is missing its agent interface or a Linux template CPU item."
+
+    - name: Create the RRD mtime items where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.create
+          params:
+            hostid: "{{ pbs_hostid }}"
+            interfaceid: "{{ pbs_interfaceid }}"
+            name: "{{ item.name }}"
+            key_: "{{ item.key }}"
+            type: 0            # Zabbix agent (passive)
+            value_type: 3      # Numeric (unsigned)
+            units: "unixtime"
+            delay: "1m"
+            history: "30d"
+            trends: "0"
+            description: "{{ item.description }}"
+            tags:
+              - {tag: "component", value: "pbs-rrd"}
+          id: 1
+      loop: "{{ pbs_item_defs }}"
+      loop_control: {label: "{{ item.key }}"}
+      when: item.key not in pbs_item_keys
+      register: pbs_item_create
+      no_log: true
+      changed_when: pbs_item_create.json is defined and pbs_item_create.json.result is defined
+      failed_when: pbs_item_create.json is defined and pbs_item_create.json.error is defined
+
+    - name: Look for the triggers this play manages
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.get
+          params:
+            output: ["triggerid", "description", "value"]
+            hostids: ["{{ pbs_hostid }}"]
+            filter:
+              description: "{{ pbs_trigger_defs | map(attribute='description') | map('replace', '@HOST@', pbs_zabbix_host) | list }}"
+          id: 1
+      register: pbs_trigger_lookup
+      check_mode: false
+      no_log: true
+      failed_when: pbs_trigger_lookup.json.error is defined
+
+    # In --check the items were not created, so trigger.create would fail on a
+    # missing item; uri is skipped in check mode anyway.
+    - name: Create the triggers where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params: >-
+            {%- set p = {'description': item.description | replace('@HOST@', pbs_zabbix_host),
+                         'expression': item.expression | replace('@HOST@', pbs_zabbix_host),
+                         'priority': item.priority,
+                         'manual_close': item.manual_close,
+                         'comments': item.comments,
+                         'tags': [{'tag': 'component', 'value': 'pbs'}]} -%}
+            {%- if item.recovery_expression is defined -%}
+            {%- set p = p | combine({'recovery_mode': 1,
+                                     'recovery_expression': item.recovery_expression | replace('@HOST@', pbs_zabbix_host)}) -%}
+            {%- endif -%}
+            {{ p }}
+          id: 1
+      loop: "{{ pbs_trigger_defs }}"
+      loop_control:
+        label: "{{ item.description | replace('@HOST@', pbs_zabbix_host) }}"
+      when: >-
+        (item.description | replace('@HOST@', pbs_zabbix_host))
+        not in (pbs_trigger_lookup.json.result | map(attribute='description') | list)
+      register: pbs_trigger_create
+      no_log: true
+      changed_when: pbs_trigger_create.json is defined and pbs_trigger_create.json.result is defined
+      failed_when: pbs_trigger_create.json is defined and pbs_trigger_create.json.error is defined
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "host: {{ pbs_zabbix_host }} (hostid {{ pbs_hostid }}, agent interface {{ pbs_interfaceid }})"
+          - "items already present: {{ pbs_item_defs | map(attribute='key') | select('in', pbs_item_keys) | list }}"
+          - "items missing{{ ' (would be created)' if ansible_check_mode else ' (created)' }}: {{ pbs_item_defs | map(attribute='key') | reject('in', pbs_item_keys) | list }}"
+          - "triggers already present: {{ pbs_trigger_lookup.json.result | map(attribute='description') | list }}"
+          - "triggers missing{{ ' (would be created)' if ansible_check_mode else ' (created)' }}: {{ pbs_trigger_defs | map(attribute='description') | map('replace', '@HOST@', pbs_zabbix_host) | reject('in', pbs_trigger_lookup.json.result | map(attribute='description') | list) | list }}"
