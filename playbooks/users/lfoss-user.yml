@@ -7,7 +7,11 @@
   remote_user: ansible
 
   vars:
-    ssh_public_key: "{{ lookup('file', 'keys/lfoss_ed25519.pub') }}"
+    # The ONE key lfoss logs in with everywhere: lfoss's own ed25519 key on cockpit
+    # (cockpit:~lfoss/.ssh/id_ed25519, SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk).
+    # Decided by Lester 2026-12-06. Path is relative to the repo root, like claude-user.yml;
+    # the old bare 'keys/...' lookup searched playbooks/users/ and never found it.
+    ssh_public_key: "{{ lookup('file', playbook_dir ~ '/../../keys/lfoss_ed25519.pub') }}"
 
   tasks:
 
@@ -23,11 +27,41 @@
         append: yes
         create_home: yes
 
-    - name: Install authorized SSH key for lfoss
+    - name: Look up lfoss's home
+      ansible.builtin.getent:
+        database: passwd
+        key: lfoss
+      tags: [keys]
+
+    - name: Check for an existing lfoss authorized_keys
+      ansible.builtin.stat:
+        path: "{{ ansible_facts.getent_passwd.lfoss[4] }}/.ssh/authorized_keys"
+      register: lfoss_authkeys
+      tags: [keys]
+
+    # Kept once (force: false), so a re-run never overwrites the pre-change copy.
+    - name: Back up lfoss authorized_keys before making it exclusive
+      ansible.builtin.copy:
+        src: "{{ lfoss_authkeys.stat.path }}"
+        dest: "{{ lfoss_authkeys.stat.path }}.pre-single-key"
+        remote_src: true
+        force: false
+        owner: lfoss
+        group: lfoss
+        mode: "0600"
+      when: lfoss_authkeys.stat.exists
+      tags: [keys]
+
+    # exclusive: every other line in ~lfoss/.ssh/authorized_keys is removed (on 2026-12-06 that
+    # was cockpit's lfoss RSA key and two ed25519 keys, 7mNV... and FA2i..., per Lester).
+    # The old file is not backed up by the module; rollback = re-run with those keys added.
+    - name: Install authorized SSH key for lfoss (only this key)
       ansible.posix.authorized_key:
         user: lfoss
         key: "{{ ssh_public_key }}"
         state: present
+        exclusive: true
+      tags: [keys]
 
     # No "Defaults:lfoss !requiretty" line: requiretty is off by default on every distro in
     # this fleet, and sudo-rs (Ubuntu's default sudo, on zabbix.home.lan) does not know the
