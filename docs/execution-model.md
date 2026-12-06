@@ -665,12 +665,13 @@ expired. **This is write-plane work too** — a playbook with an explicit gate, 
 `for host in ...; do ssh rm -rf; done`.
 
 The five cleanup items — 58.1 GB of dead `/opt/openclaw` trees (the 12 non-gateway
-hosts' trees were removed 2026-12-06 by `playbooks/once-openclaw-migration-cleanup.yml`,
-deleted, see git history; the gateway's is still there), `/srv/openclaw`
-tarballs, the `openclaw-artifacts` nginx site, moved-aside `.pre-npm.disabled`
-wrappers, and the unapproved `Lester's S23 Ultra` device — are tracked in the
-homelab-vault `TODO.md`, under "OpenClaw — cleanup", along with per-host disk
-measurements.
+hosts' trees were removed 2026-12-06 by `playbooks/once-openclaw-migration-cleanup.yml`),
+`/srv/openclaw` tarballs, the `openclaw-artifacts` nginx site, moved-aside
+`.pre-npm.disabled` wrappers, and the unapproved `Lester's S23 Ultra` device — are
+all done. The gateway's tree and leftovers went 2026-12-06 by
+`playbooks/once-openclaw-gateway-cleanup.yml`. Both playbooks were deleted after
+their runs; see git history. The record is in homelab-vault `DONE.md`, under
+"OpenClaw — cleanup".
 
 ## Tracked in the other repo
 
