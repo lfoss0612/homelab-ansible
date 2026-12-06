@@ -85,6 +85,44 @@
         DEBIAN_FRONTEND: noninteractive
       register: os_update_result
 
+    # The downloaded .debs stay in /var/cache/apt/archives after every run;
+    # nothing else on the fleet clears them (689 MB on openclaw, 2026-12-06).
+    - name: Clear the downloaded package cache
+      ansible.builtin.apt:
+        clean: true
+      when: os_update_result is changed
+
+    # autoremove stays off above on purpose: a blanket autoremove could take
+    # anything apt considers orphaned. This removes ONLY old kernel packages,
+    # and only those apt itself lists as auto-removable. Debian's and Ubuntu's
+    # /etc/kernel/postinst.d/apt-auto-removal protects the running kernel and
+    # the newest installed ones, so the running kernel plus a fallback always
+    # stay. Proxmox hosts are skipped: their kernels are proxmox-kernel-*
+    # packages that Proxmox manages itself.
+    - name: List old kernel packages apt would autoremove
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          apt-get -s -o Debug::NoLocking=1 autoremove \
+            | awk '/^Remv /{print $2}' \
+            | grep -E '^linux-(image|modules|modules-extra|headers)-[0-9]' || true
+        executable: /bin/bash
+      register: os_update_old_kernels
+      changed_when: false
+      check_mode: false
+      when: inventory_hostname not in groups['proxmox_hosts']
+
+    - name: Remove old kernel packages (running kernel and fallback kept)
+      ansible.builtin.apt:
+        name: "{{ os_update_old_kernels.stdout_lines }}"
+        state: absent
+        purge: true
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      when:
+        - inventory_hostname not in groups['proxmox_hosts']
+        - os_update_old_kernels.stdout_lines | default([]) | length > 0
+
     - name: Check whether a reboot is needed
       # Debian/Ubuntu drop this file; Proxmox kernels do not, so also compare the
       # running kernel against the newest one installed under /boot.
