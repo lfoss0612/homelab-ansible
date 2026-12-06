@@ -25,10 +25,22 @@
 #            about 6 minutes in instead of waiting 1-1.5 h for a manual reset. The NFS mount
 #            (template) is soft, and no hung-task report appeared outside the two NVMe
 #            events in 10 days of netconsole log.
-#         c. Hardware watchdog: sp5100_tco (AMD FCH TCO) loaded via modules-load.d, and
-#            systemd pets it (RuntimeWatchdogSec=30s, RebootWatchdogSec=10min). It catches a
-#            hard freeze, or a panic whose reboot itself hangs. The Proxmox kernel package
-#            blacklists sp5100_tco only for alias autoload; explicit loading still works.
+#            Kept short on purpose (3rd hang, 17:11 EST): hung_task_warnings=2 and console
+#            loglevel 5 via 99-printk.conf (was a hand-made 7). With hundreds of stack traces
+#            going out over netconsole the kernel stopped mid-report and never reached the
+#            panic and reboot. Level 5 still sends warnings (NVMe timeouts, FLR, I/O errors,
+#            pool suspended, the hung-task headers, the panic itself) but not the KERN_INFO
+#            stack dumps, which stay in the local ring buffer.
+#         c. Hardware watchdog: sp5100_tco (AMD FCH TCO) loaded by sp5100-tco-load.service,
+#            and systemd pets it (RuntimeWatchdogSec=30s, RebootWatchdogSec=10min). It is
+#            meant to catch a hard freeze, or a panic whose reboot itself hangs.
+#            The Proxmox kernel package deny-lists sp5100_tco, and systemd-modules-load honours
+#            that ("Module 'sp5100_tco' is deny-listed (by kmod)"), so a modules-load.d entry
+#            does nothing at boot. An explicit `modprobe sp5100_tco` ignores the deny-list,
+#            hence the oneshot unit. The old modules-load.d file is removed.
+#            UNTESTED: whether the TCO timeout actually resets this board (Gigabyte B850I,
+#            BIOS F6). In the 3rd hang it was armed and nothing could pet it, yet the box sat
+#            dead for 1.5 h. Test in the hands-on window before relying on it.
 #            CONFLICT: Proxmox HA's watchdog-mux wants /dev/watchdog for itself. HA is unused
 #            on this cluster today (no /etc/pve/ha/resources.cfg); enabling HA later means
 #            removing the system.conf.d drop-in first. If the module loads but exposes no
@@ -38,7 +50,8 @@
 #   pve  systemctl disable --now netconsole.service; systemctl enable --now netconsole-pve-ai.service
 #        rm /etc/sysctl.d/90-hang-recovery.conf && sysctl --system
 #        rm /etc/systemd/system.conf.d/90-hw-watchdog.conf && systemctl daemon-reexec
-#        rm /etc/modules-load.d/sp5100_tco.conf   (module unloads at next boot)
+#        systemctl disable sp5100-tco-load.service   (module unloads at next boot)
+#        echo 'kernel.printk = 7 4 1 7' > /etc/sysctl.d/99-printk.conf && sysctl --system
 #   pbs  systemctl disable --now netconsole-rx.service
 #
 # Usage:
@@ -159,6 +172,9 @@
       kernel.hardlockup_panic: 1
       kernel.panic_on_oops: 1
       kernel.panic: 30
+      kernel.hung_task_warnings: 2
+    # console_loglevel 5: warnings and worse reach netconsole, stack dumps (KERN_INFO) do not.
+    hang_printk: "5 4 1 7"
 
   handlers:
     - name: systemd daemon-reexec
@@ -225,9 +241,24 @@
           {% endfor %}
       register: sysctl_file
 
-    - name: Load the sysctl file
-      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-hang-recovery.conf
-      when: sysctl_file.changed and not ansible_check_mode
+    # 99-printk.conf was hand-made (7 4 1 7, for netconsole); it sorts after 90-, so the
+    # console level is managed in that file rather than overridden from ours.
+    - name: Console log level for netconsole
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-printk.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
+          # 5 = warnings and worse reach the console and netconsole; KERN_INFO stack dumps stay
+          # in the ring buffer, so a hung-task flood cannot stall the panic (2026-12-05).
+          kernel.printk = {{ hang_printk }}
+      register: printk_file
+
+    - name: Load the sysctl files
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-hang-recovery.conf -p /etc/sysctl.d/99-printk.conf
+      when: (sysctl_file.changed or printk_file.changed) and not ansible_check_mode
       changed_when: true
 
     # ---- c. hardware watchdog ----------------------------------------------
@@ -249,23 +280,48 @@
           {{ ha_check.stdout }}: Proxmox HA owns the watchdog through watchdog-mux. Leave the
           hardware watchdog to HA and drop part c of this play.
 
-    - name: Load sp5100_tco at boot
+    # systemd-modules-load refuses deny-listed modules, so this file never worked at boot.
+    - name: Remove the ineffective modules-load.d entry
+      ansible.builtin.file:
+        path: /etc/modules-load.d/sp5100_tco.conf
+        state: absent
+
+    - name: Oneshot that loads sp5100_tco at boot despite the Proxmox deny-list
       ansible.builtin.copy:
-        dest: /etc/modules-load.d/sp5100_tco.conf
+        dest: /etc/systemd/system/sp5100-tco-load.service
         owner: root
         group: root
         mode: "0644"
         content: |
           # Managed by homelab-ansible playbooks/pve-hang-recovery.yml
-          # AMD FCH hardware watchdog, petted by systemd (system.conf.d/90-hw-watchdog.conf).
-          # Conflicts with Proxmox HA (watchdog-mux); remove both files before enabling HA.
-          sp5100_tco
+          # The Proxmox kernel deny-lists sp5100_tco and systemd-modules-load honours that;
+          # an explicit modprobe does not. PID 1 opens /dev/watchdog0 on its next keep-alive
+          # once the device exists (system.conf.d/90-hw-watchdog.conf).
+          # Conflicts with Proxmox HA (watchdog-mux); disable this unit before enabling HA.
+          # UNTESTED whether the TCO timeout resets this board; see the playbook header.
+          [Unit]
+          Description=Load the AMD FCH TCO hardware watchdog (sp5100_tco)
+          DefaultDependencies=no
+          After=systemd-modules-load.service
+          Before=sysinit.target
 
-    - name: Load sp5100_tco now
-      ansible.builtin.command: modprobe sp5100_tco
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/sbin/modprobe sp5100_tco
+
+          [Install]
+          WantedBy=sysinit.target
+      register: tco_unit
+
+    - name: Enable and start the loader
+      ansible.builtin.systemd_service:
+        name: sp5100-tco-load.service
+        enabled: true
+        state: started
+        daemon_reload: true
       register: tco_load
       when: not ansible_check_mode
-      changed_when: false
       failed_when: false
 
     - name: Look for the watchdog device
@@ -306,15 +362,33 @@
     - name: Flush handlers
       ansible.builtin.meta: flush_handlers
 
+    # If the device appeared after PID 1 started (the boot after 2026-12-05 had none), make
+    # sure PID 1 has actually opened it rather than trusting a lazy re-open.
+    - name: Does PID 1 hold the watchdog?
+      ansible.builtin.shell: ls -l /proc/1/fd 2>/dev/null | grep -c /dev/watchdog || true
+      register: pid1_wd
+      check_mode: false
+      changed_when: false
+
+    - name: Re-exec systemd so it opens the watchdog
+      ansible.builtin.command: systemctl daemon-reexec
+      when:
+        - not ansible_check_mode
+        - wd_dev.stdout_lines[0] == 'present'
+        - pid1_wd.stdout | int == 0
+      changed_when: true
+
     # ---- verify ----------------------------------------------------------------
     - name: Read back the live values
       ansible.builtin.shell: |
         set -u
-        for k in {{ hang_sysctls.keys() | join(' ') }}; do echo "$k=$(sysctl -n $k)"; done
+        export SYSTEMD_PAGER= PAGER=cat
+        for k in {{ hang_sysctls.keys() | join(' ') }} kernel.printk; do echo "$k=$(sysctl -n $k)"; done
+        echo "pid1 holds watchdog: $(ls -l /proc/1/fd 2>/dev/null | grep -c /dev/watchdog)"
         echo "netconsole.service=$(systemctl is-active netconsole.service)"
         echo "netconsole-pve-ai.service=$(systemctl is-enabled netconsole-pve-ai.service 2>&1)"
         journalctl -k -b --no-pager -o cat | grep -E 'netconsole: (network logging started|remote IPv4)' | tail -3
-        echo "watchdog: $(systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec -p WatchdogDevice | paste -sd' ')"
+        echo "watchdog: $(systemctl show --no-pager -p RuntimeWatchdogUSec -p RebootWatchdogUSec -p WatchdogDevice | paste -sd' ')"
         cat /sys/class/watchdog/watchdog0/identity /sys/class/watchdog/watchdog0/state /sys/class/watchdog/watchdog0/timeout 2>/dev/null | paste -sd' '
       args: {executable: /bin/bash}
       register: readback
@@ -326,7 +400,7 @@
         nc_marker: "netconsole test {{ lookup('pipe', 'date +%Y%m%dT%H%M%S') }}"
 
     - name: Send a test line through netconsole
-      ansible.builtin.shell: echo "<4>{{ nc_marker }}" > /dev/kmsg
+      ansible.builtin.shell: echo "<4>{{ nc_marker }}" > /dev/kmsg   # level 4 < console level 5
       register: kmsg_test
       when: not ansible_check_mode
       changed_when: false
@@ -335,7 +409,7 @@
       ansible.builtin.debug:
         msg:
           - "{{ readback.stdout_lines }}"
-          - "sp5100_tco load: rc={{ tco_load.rc | default('skipped') }} {{ tco_load.stderr | default('') }}"
+          - "sp5100_tco loader: {{ tco_load.state | default('skipped') }} {{ tco_load.msg | default('') }}"
           - "watchdog device: {{ wd_dev.stdout_lines }}"
           - "test line: {{ kmsg_test.cmd | default('not sent (check mode)') }}"
 
