@@ -1,0 +1,358 @@
+---
+# VM / LXC offline alerting: two changes, asked for together on 2026-12-06.
+#
+# 1. "Not running" fires only after 10 minutes, at High.
+#
+#    The vendor template "Proxmox VE by HTTP" ships two trigger prototypes,
+#    "VM [...]: Not running" (QEMU discovery) and "LXC [...]: Not running"
+#    (LXC discovery), as last(vmstatus)<>"running" at Average. That fires on
+#    the first non-running poll (about 50 s after `qm shutdown`, measured
+#    2026-12-06 03:41), so the weekly stop-mode backups and every planned
+#    reboot page. This play rewrites both prototypes to:
+#
+#        count(vmstatus,10m)>0 and count(vmstatus,10m,"eq","running")=0
+#
+#    i.e. PROBLEM once there has been no "running" value for 10 minutes,
+#    and OK on the first "running" value after that. The count(...)>0 guard
+#    keeps a Proxmox API outage (no values at all) from raising one
+#    "Not running" per guest; "Proxmox VE: API service not available" (High)
+#    already covers that case. Priority goes 3 (Average) -> 4 (High).
+#    Descriptions are left alone so existing problem names and any
+#    dashboards keep matching.
+#
+#    VENDOR TEMPLATE EDIT - a re-import of "Proxmox VE by HTTP" reverts it,
+#    same as zabbix-filter-qemu-templates.yml and
+#    zabbix-split-proxmox-memory-triggers.yml. Idempotent, so re-run after any
+#    template import. The template prototypes are edited (not the host-level
+#    copies on pve-router.home.lan), because an inherited prototype's
+#    expression cannot be changed on the host.
+#
+# 2. Server-side TCP port check per guest, High after 3 missed polls.
+#
+#    Catches the case the Proxmox status cannot: a guest that is wedged while
+#    Proxmox still reports it "running". A port check (rather than ICMP) tests
+#    that the guest's main service actually answers, not just its IP stack.
+#    net.tcp.service[tcp,<ip>,<port>] Simple check polled by the Zabbix server
+#    itself (no agent involved), 1m delay, trigger max(...,#3)=0 at High -
+#    same shape as zabbix-opnsense-wan-gateway-monitoring.yml.
+#
+#    Each item sits on the guest's own Zabbix host. haos has no Zabbix host
+#    (Home Assistant OS, deliberately outside the inventory - see
+#    inventory.ini), so its item hangs on zabbix.home.lan with a name that
+#    says what it is, rather than inventing a host for one item.
+#
+#    Ports: SSH 22 on the Linux guests, 8123 (Home Assistant UI) on haos, 53
+#    (Unbound DNS, what the whole house depends on) on OPNsense - 443 does not
+#    answer on 10.0.5.1 (the web UI is on 8443). Every target below accepted a
+#    TCP connection from the Zabbix server (10.0.5.9) on 2026-12-06. The
+#    zabbix VM itself is left out, and pbs is bare metal, not a guest.
+#
+#    desktop is openclaw_optional (may be powered off on purpose). Its port
+#    trigger will fire while it is off, exactly as its "Not running" trigger
+#    already does. Kept for consistency; flip `enabled: false` on its entry
+#    to create the trigger disabled instead.
+#
+# item.delete / trigger.delete are refused to this token, so this is
+# get-then-create / get-then-update only; a bad run is corrected forward.
+# no_log on every API call (see zabbix-opnsense-wan-gateway-monitoring.yml).
+#
+# Usage:
+#   ansible-playbook playbooks/zabbix-vm-offline-alerts.yml --check --diff
+#   ansible-playbook playbooks/zabbix-vm-offline-alerts.yml
+
+- name: VM / LXC offline alerting
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    proxmox_template: "Proxmox VE by HTTP"
+    not_running_priority: 4   # High
+
+    # @TPL@ is replaced with the template's technical name. !unsafe because
+    # "{#" opens a Jinja comment.
+    not_running_prototypes:
+      - rule: "QEMU discovery"
+        expression: !unsafe 'count(/@TPL@/proxmox.qemu.vmstatus[{#QEMU.ID}],10m)>0 and count(/@TPL@/proxmox.qemu.vmstatus[{#QEMU.ID}],10m,"eq","running")=0'
+      - rule: "LXC discovery"
+        expression: !unsafe 'count(/@TPL@/proxmox.lxc.vmstatus[{#LXC.ID}],10m)>0 and count(/@TPL@/proxmox.lxc.vmstatus[{#LXC.ID}],10m,"eq","running")=0'
+
+    port_priority: 4          # High
+    port_targets:
+      - {host: cockpit.home.lan,      ip: 10.0.5.10,   port: 22,   label: cockpit,      service: SSH, enabled: true}
+      - {host: pdm.home.lan,          ip: 10.0.5.8,    port: 22,   label: pdm,          service: SSH, enabled: true}
+      - {host: opnsense.home.lan,     ip: 10.0.5.1,    port: 53,   label: OPNsense,     service: DNS, enabled: true}
+      - {host: omv.home.lan,          ip: 10.1.5.2,    port: 22,   label: omv,          service: SSH, enabled: true}
+      - {host: vscode.home.lan,       ip: 10.10.5.2,   port: 22,   label: vscode,       service: SSH, enabled: true}
+      - {host: openclaw.home.lan,     ip: 10.0.5.7,    port: 22,   label: openclaw,     service: SSH, enabled: true}
+      - {host: desktop.home.lan,      ip: 10.10.5.198, port: 22,   label: desktop,      service: SSH, enabled: true}
+      - {host: k8s-master.home.lan,   ip: 10.2.5.2,    port: 22,   label: k8s-master,   service: SSH, enabled: true}
+      - {host: k8s-worker.home.lan,   ip: 10.2.5.3,    port: 22,   label: k8s-worker,   service: SSH, enabled: true}
+      - {host: k8s-worker-2.home.lan, ip: 10.2.5.4,    port: 22,   label: k8s-worker-2, service: SSH, enabled: true}
+      - {host: zabbix.home.lan,       ip: 10.10.5.3,   port: 8123, label: haos,         service: Home Assistant, enabled: true}
+
+  tasks:
+    # ---- 1. "Not running" prototypes on the vendor template ----------------
+    - name: Template - resolve "{{ proxmox_template }}"
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: template.get
+          params:
+            output: ["templateid", "host", "name"]
+            filter: {name: ["{{ proxmox_template }}"]}
+          id: 1
+      register: tpl_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        tpl_lookup.json.error is defined
+        or (tpl_lookup.json.result | default([]) | length) != 1
+
+    - name: Template - read its trigger prototypes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.get
+          params:
+            output: ["triggerid", "description", "expression", "priority", "status"]
+            templateids: ["{{ tpl_lookup.json.result[0].templateid }}"]
+            selectDiscoveryRule: ["name"]
+            expandExpression: true
+          id: 1
+      register: tp_lookup
+      check_mode: false
+      no_log: true
+      failed_when: tp_lookup.json.error is defined
+
+    - name: Template - work out the pending prototype changes
+      ansible.builtin.set_fact:
+        tp_pending: >-
+          {%- set out = [] -%}
+          {%- for spec in not_running_prototypes -%}
+          {%-   set want = spec.expression | replace('@TPL@', tpl_lookup.json.result[0].host) -%}
+          {%-   for tp in tp_lookup.json.result
+                  if tp.discoveryRule.name == spec.rule
+                  and tp.description is search(': Not running$') -%}
+          {%-     if tp.expression != want or tp.priority | string != not_running_priority | string -%}
+          {%-       set _ = out.append({'triggerid': tp.triggerid, 'rule': spec.rule,
+                                        'description': tp.description,
+                                        'have_expression': tp.expression, 'want_expression': want,
+                                        'have_priority': tp.priority,
+                                        'want_priority': not_running_priority | string}) -%}
+          {%-     endif -%}
+          {%-   endfor -%}
+          {%- endfor -%}
+          {{ out }}
+        tp_found: >-
+          {{ tp_lookup.json.result
+             | selectattr('description', 'search', ': Not running$')
+             | selectattr('discoveryRule.name', 'in', not_running_prototypes | map(attribute='rule') | list)
+             | list | length }}
+
+    - name: Template - stop unless exactly one "Not running" prototype per rule
+      ansible.builtin.assert:
+        that: tp_found | int == not_running_prototypes | length
+        fail_msg: >-
+          Expected {{ not_running_prototypes | length }} "...: Not running"
+          prototypes on {{ proxmox_template }}, found {{ tp_found }}. Has the
+          template changed? Not editing blind.
+        quiet: true
+
+    - name: Template - show pending prototype changes
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.rule }} / {{ item.description }} (triggerid {{ item.triggerid }}):
+          priority {{ item.have_priority }} -> {{ item.want_priority }};
+          expression {{ item.have_expression }} -> {{ item.want_expression }}
+      loop: "{{ tp_pending }}"
+      loop_control: {label: "{{ item.rule }}"}
+
+    - name: Template - apply the prototype changes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.update
+          params:
+            triggerid: "{{ item.triggerid }}"
+            expression: "{{ item.want_expression }}"
+            priority: "{{ not_running_priority }}"
+          id: 1
+      register: tp_update
+      loop: "{{ tp_pending }}"
+      loop_control: {label: "{{ item.rule }}"}
+      no_log: true
+      changed_when: true
+      failed_when: tp_update.json is defined and tp_update.json.error is defined
+
+    # ---- 2. per-guest TCP port reachability -------------------------------
+    - name: Port - build the wanted items and triggers
+      ansible.builtin.set_fact:
+        port_wanted: >-
+          {%- set out = [] -%}
+          {%- for t in port_targets -%}
+          {%-   set _ = out.append(t | combine({
+                  'key': 'net.tcp.service[tcp,' ~ t.ip ~ ',' ~ t.port ~ ']',
+                  'item_name': t.label ~ ' ' ~ t.service ~ ' (' ~ t.ip ~ ':' ~ t.port ~ ') TCP port reachability',
+                  'trigger_desc': t.label ~ ' ' ~ t.service ~ ' (' ~ t.ip ~ ':' ~ t.port ~ ') is not answering'})) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Port - resolve the Zabbix host ids
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter: {host: "{{ port_targets | map(attribute='host') | unique | list }}"}
+          id: 1
+      register: port_hosts
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        port_hosts.json.error is defined
+        or (port_hosts.json.result | default([]) | length)
+           != (port_targets | map(attribute='host') | unique | list | length)
+
+    - name: Port - map host names to ids
+      ansible.builtin.set_fact:
+        port_hostids: "{{ port_hosts.json.result | items2dict(key_name='host', value_name='hostid') }}"
+
+    - name: Port - read existing net.tcp.service items
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.get
+          params:
+            output: ["itemid", "key_"]
+            hostids: "{{ port_hostids.values() | list }}"
+            selectHosts: ["host"]
+            search: {key_: "net.tcp.service["}
+            startSearch: true
+          id: 1
+      register: port_items
+      check_mode: false
+      no_log: true
+      failed_when: port_items.json.error is defined
+
+    - name: Port - read existing triggers on those hosts
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.get
+          params:
+            output: ["triggerid", "description"]
+            hostids: "{{ port_hostids.values() | list }}"
+          id: 1
+      register: port_triggers
+      check_mode: false
+      no_log: true
+      failed_when: port_triggers.json.error is defined
+
+    - name: Port - work out what is missing
+      ansible.builtin.set_fact:
+        have_item_keys: >-
+          {{ port_items.json.result
+             | map(attribute='hosts') | map('first') | map(attribute='host')
+             | zip(port_items.json.result | map(attribute='key_'))
+             | map('join', '|') | list }}
+        have_trigger_descs: "{{ port_triggers.json.result | map(attribute='description') | list }}"
+
+    - name: Port - create the missing items
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: item.create
+          params:
+            hostid: "{{ port_hostids[item.host] }}"
+            name: "{{ item.item_name }}"
+            key_: "{{ item.key }}"
+            type: 3        # Simple check - polled by the Zabbix server itself
+            value_type: 3  # numeric unsigned (net.tcp.service returns 0/1)
+            delay: "1m"
+            description: >-
+              1 = {{ item.label }} accepted a TCP connection on {{ item.ip }}:{{ item.port }}
+              ({{ item.service }}) on the last poll, 0 = it did not. Checked by
+              the Zabbix server directly, so this still reports a guest that is
+              wedged while Proxmox says running.
+            tags:
+              - {tag: "component", value: "vm-reachability"}
+              - {tag: "target", value: "{{ item.label }}"}
+          id: 1
+      register: item_create
+      loop: "{{ port_wanted }}"
+      loop_control: {label: "{{ item.host }} {{ item.key }}"}
+      when: (item.host ~ '|' ~ item.key) not in have_item_keys
+      no_log: true
+      changed_when: item_create.json is defined and item_create.json.result is defined
+      failed_when: item_create.json is defined and item_create.json.error is defined
+
+    - name: Port - create the missing triggers
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.create
+          params:
+            description: "{{ item.trigger_desc }}"
+            # Three consecutive failed polls (three minutes at 1m), same as
+            # the WAN gateway and MetalLB VIP triggers.
+            expression: "max(/{{ item.host }}/{{ item.key }},#3)=0"
+            priority: "{{ port_priority }}"
+            status: "{{ 0 if item.enabled else 1 }}"
+            manual_close: 0
+            tags:
+              - {tag: "component", value: "vm-reachability"}
+              - {tag: "target", value: "{{ item.label }}"}
+          id: 1
+      register: trigger_create
+      loop: "{{ port_wanted }}"
+      loop_control: {label: "{{ item.trigger_desc }}"}
+      when: item.trigger_desc not in have_trigger_descs
+      no_log: true
+      changed_when: trigger_create.json is defined and trigger_create.json.result is defined
+      failed_when: trigger_create.json is defined and trigger_create.json.error is defined
+
+    # Computed from the pre-change state, not `is changed`: under --check the
+    # uri writes are skipped, so `is changed` would say "nothing" every time.
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ 'WOULD ' if ansible_check_mode else '' }}update {{ tp_pending | length }} template prototype(s): {{ tp_pending | map(attribute='rule') | join(', ') or 'none' }}"
+          - "{{ 'WOULD ' if ansible_check_mode else '' }}create items: {{ port_wanted | map(attribute='host') | zip(port_wanted | map(attribute='key')) | map('join', '|') | reject('in', have_item_keys) | list | join(', ') or 'none' }}"
+          - "{{ 'WOULD ' if ansible_check_mode else '' }}create triggers: {{ port_wanted | map(attribute='trigger_desc') | reject('in', have_trigger_descs) | list | join('; ') or 'none' }}"
