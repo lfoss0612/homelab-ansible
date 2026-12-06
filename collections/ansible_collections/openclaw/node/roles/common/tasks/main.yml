@@ -360,6 +360,17 @@
     openclaw_cli_version.rc != 0 or
     openclaw_version not in openclaw_cli_version.stdout
 
+# Each `npm install -g` leaves the downloaded tarballs in root's npm cache
+# (/root/.npm/_cacache) and nothing ever prunes it: on the gateway it had
+# reached 1.4 GB by 2026-12-06 and helped push / past 90%. The installed
+# package is all a node needs, so drop the cache right after a real install.
+# Gated on the install having run, so a converged host does nothing here.
+- name: Clear the npm cache after an openclaw CLI install
+  ansible.builtin.command: npm cache clean --force
+  # lint-check-mode: ignore (follows a mutating install that is itself skipped under --check)
+  changed_when: true
+  when: openclaw_cli_install is changed
+
 # --- DNS resolver assertion -------------------------------------------------
 # Independently-gated fixes for DNS misconfigurations found by hand on the
 # gateway, pbs, and pve-ai on 2026-08-02 (see docs/execution-model.md and
