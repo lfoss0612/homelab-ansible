@@ -16,12 +16,17 @@
 # Codifies a config first applied by hand on cockpit on 2026-09-22/23 during incident recovery --
 # see the incident note above for why (this repo's own rule is "never by hand on the host").
 #
+# Targets inventory group [claude_access_controlled] (cockpit + zabbix since 2026-12-06).
+# On zabbix the drop-in sorts before cloud-init's 50-cloud-init.conf ("PasswordAuthentication
+# yes"); sshd keeps the first value it sees and a Match block ends at the end of its included
+# file, so that global setting still applies to every account except claude.
+#
 # Usage:
 #   ansible-playbook playbooks/deploy-claude-ssh-restrictions.yml --check --diff
-#   ansible-playbook playbooks/deploy-claude-ssh-restrictions.yml
+#   ansible-playbook playbooks/deploy-claude-ssh-restrictions.yml --limit zabbix.home.lan
 
 - name: Deploy claude/openclaw SSH restrictions and audit logging
-  hosts: "{{ claude_ssh_restrictions_hosts | default('cockpit.home.lan') }}"
+  hosts: "{{ claude_ssh_restrictions_hosts | default('claude_access_controlled') }}"
   become: true
   gather_facts: false
 
@@ -63,10 +68,21 @@
               AllowTcpForwarding no
 
           {% endfor %}
-      notify: restart ssh
+      notify:
+        - validate full sshd config
+        - restart ssh
       tags: [claude-ssh-restrictions]
 
   handlers:
+    # The copy task's validate only proves the drop-in parses on its own. This checks the
+    # whole config as sshd will load it (main file + every drop-in) before the restart, so a
+    # conflict with another drop-in fails the play instead of taking sshd down. Handlers run
+    # in the order listed here, so a failure stops the restart below.
+    - name: validate full sshd config
+      command: /usr/sbin/sshd -t
+      changed_when: false
+      check_mode: false  # read-only; under --check it proves the current config still parses
+
     # NOT reload: cockpit hits a pre-existing systemd socket-activation bug on `reload`
     # ("fatal: Cannot bind any address"), unrelated to this config's content. `restart` avoids it.
     - name: restart ssh

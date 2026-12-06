@@ -28,6 +28,10 @@
         key: "{{ ssh_public_key }}"
         state: present
 
+    # No "Defaults:lfoss !requiretty" line: requiretty is off by default on every distro in
+    # this fleet, and sudo-rs (Ubuntu's default sudo, on zabbix.home.lan) does not know the
+    # setting at all. There it made every sudo call warn "unknown setting 'requiretty'" and
+    # made `visudo -c` report the file invalid, so this task's own validate would have failed.
     - name: Ensure sudoers file for lfoss
       ansible.builtin.copy:
         dest: /etc/sudoers.d/lfoss
@@ -36,7 +40,6 @@
         mode: "0440"
         content: |
           lfoss ALL=(ALL) NOPASSWD:ALL
-          Defaults:lfoss !requiretty
         validate: "visudo -cf %s"
 
     # runuser rather than `become_user: lfoss`: the ansible user's sudoers runas

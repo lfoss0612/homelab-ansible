@@ -1,144 +1,152 @@
 ---
-# Create Zabbix Trapper Items for Claude Access Audit
+# Create the Zabbix trapper items that playbooks/audit-claude-access.yml reports into.
 #
-# Creates items to receive audit results from audit-claude-access.yml playbook
-# Requires Zabbix API access and community.zabbix collection
+# One set of four items per host in inventory group [claude_access_controlled] (the same group
+# the audit runs over), on that host's own Zabbix host, because the audit sends each host's
+# result under its own inventory name:
+#   - homelab.claude.access.audit                  (text: PASSED/FAILED)
+#   - homelab.claude.access.audit.violations       (unsigned: count)
+#   - homelab.claude.access.audit.ssh_restrictions (unsigned: 1=OK, 0=FAILED)
+#   - homelab.claude.access.audit.sudoers          (unsigned: 1=OK, 0=FAILED)
+# Without them the server silently discards every value the audit sends.
+#
+# Talks to the JSON-RPC API with the shared vaulted token, like every other zabbix-*.yml play
+# here (cpu-temp-monitor-zabbix-setup.yml is the model). Get-then-create, so a re-run is a no-op.
+# Rewritten 2026-12-06: the first version logged in as Admin with a password, ran
+# community.zabbix.zabbix_user state=present against the Admin account itself, used an
+# https://zabbix.home.lan URL that serves nothing, and defined vars in terms of themselves
+# (a templating loop), so it never ran.
+#
+# Under --check the lookups run (check_mode: false) and the creates are skipped, so a dry run
+# shows which items are missing but creates nothing. Read "skipped" on a create as "would create".
 #
 # Usage:
-#   ansible-playbook playbooks/setup-claude-audit-zabbix-items.yml \
-#     -e zabbix_api_user=Admin -e zabbix_api_cred=<zabbix_password>
+#   ansible-playbook playbooks/setup-claude-audit-zabbix-items.yml --check --diff
+#   ansible-playbook playbooks/setup-claude-audit-zabbix-items.yml
 #
-# Items created:
-#   - homelab.claude.access.audit (text: PASSED/FAILED)
-#   - homelab.claude.access.audit.violations (numeric: count)
-#   - homelab.claude.access.audit.ssh_restrictions (numeric: 1/0)
-#   - homelab.claude.access.audit.sudoers (numeric: 1/0)
+# Rollback: delete the items (key homelab.claude.access.audit*) on each host in the Zabbix UI.
+# item.delete is not granted to this repo's token.
 
-- name: Setup Zabbix Items for Claude Access Audit
+- name: Create Zabbix trapper items for the Claude access audit
   hosts: localhost
   gather_facts: false
+  # API-only play; ansible.cfg's global become = True would sudo every request for nothing.
+  become: false
+
   vars:
-    zabbix_server_url: "https://zabbix.home.lan"
-    zabbix_host: "{{ zabbix_host | default('cockpit.home.lan') }}"
-    # Credentials (set via environment or -e flag)
-    zabbix_api_user: "{{ zabbix_api_user | default('Admin') }}"
-    zabbix_api_cred: "{{ zabbix_api_cred | default(lookup('env', 'ZABBIX_PASSWORD')) }}"
+    zabbix_api: "http://10.0.5.9/zabbix/api_jsonrpc.php"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    claude_audit_zabbix_hosts: "{{ groups['claude_access_controlled'] | default([]) }}"
+    # value_type: 4 = text, 3 = numeric unsigned. type 2 = Zabbix trapper.
+    claude_audit_items:
+      - key: homelab.claude.access.audit
+        name: "Claude access audit: status"
+        value_type: 4
+        description: "PASSED/FAILED from playbooks/audit-claude-access.yml (weekly, claude-access-audit.timer on cockpit)."
+      - key: homelab.claude.access.audit.violations
+        name: "Claude access audit: violations"
+        value_type: 3
+        description: "Number of access-control violations the last audit found."
+      - key: homelab.claude.access.audit.ssh_restrictions
+        name: "Claude access audit: SSH key restrictions"
+        value_type: 3
+        description: "claude authorized_keys options present (1=OK, 0=FAILED)."
+      - key: homelab.claude.access.audit.sudoers
+        name: "Claude access audit: sudoers"
+        value_type: 3
+        description: "No blanket/root/shell sudo rule for claude (1=OK, 0=FAILED)."
 
   tasks:
-    - name: Validate Zabbix credentials
-      assert:
-        that:
-          - zabbix_api_cred | length > 0
-        fail_msg: |
-          Zabbix credentials required. Set via:
-            - Environment: export ZABBIX_PASSWORD=<cred>
-            - CLI flag: -e zabbix_api_cred=<cred>
-      tags: [always]
+    - name: Assert the inventory group exists
+      ansible.builtin.assert:
+        that: claude_audit_zabbix_hosts | length > 0
+        fail_msg: "[claude_access_controlled] is empty or missing from the inventory."
 
-    - name: Authenticate to Zabbix API
-      community.zabbix.zabbix_user:
-        server_url: "{{ zabbix_server_url }}"
-        login_user: "{{ zabbix_api_user }}"
-        login_password: "{{ zabbix_api_cred }}"
-        username: "{{ zabbix_api_user }}"
-        validate_certs: false
-        state: present
-      register: zabbix_auth
-      tags: [zabbix, items]
+    - name: Resolve the Zabbix hosts
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter:
+              host: "{{ claude_audit_zabbix_hosts }}"
+          id: 1
+      register: claude_audit_host_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        claude_audit_host_lookup.json is not defined
+        or claude_audit_host_lookup.json.error is defined
+        or (claude_audit_host_lookup.json.result | length) != (claude_audit_zabbix_hosts | length)
 
-    - name: Get host ID for {{ zabbix_host }}
-      community.zabbix.zabbix_host_info:
-        server_url: "{{ zabbix_server_url }}"
-        login_user: "{{ zabbix_api_user }}"
-        login_password: "{{ zabbix_api_cred }}"
-        validate_certs: false
-        host_name: "{{ zabbix_host }}"
-      register: host_info
-      tags: [zabbix, items]
+    - name: Read existing audit items
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: item.get
+          params:
+            output: ["itemid", "key_", "hostid"]
+            hostids: "{{ claude_audit_host_lookup.json.result | map(attribute='hostid') | list }}"
+            search:
+              key_: homelab.claude.access.audit
+          id: 1
+      register: claude_audit_item_lookup
+      check_mode: false
+      no_log: true
+      failed_when: claude_audit_item_lookup.json is not defined or claude_audit_item_lookup.json.error is defined
 
-    - name: Set host ID fact
-      set_fact:
-        zabbix_hostid: "{{ host_info.zabbix_host[0].hostid }}"
-      when: host_info.zabbix_host | length > 0
-      tags: [zabbix, items]
+    - name: Work out which items are missing
+      ansible.builtin.set_fact:
+        claude_audit_existing: >-
+          {{ claude_audit_item_lookup.json.result
+             | map(attribute='hostid') | zip(claude_audit_item_lookup.json.result | map(attribute='key_'))
+             | map('join', '|') | list }}
 
-    - name: Validate host found
-      assert:
-        that:
-          - zabbix_hostid is defined
-        fail_msg: "Host '{{ zabbix_host }}' not found in Zabbix"
-      tags: [zabbix, items]
+    - name: Create missing audit items
+      ansible.builtin.uri:
+        url: "{{ zabbix_api }}"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: item.create
+          params:
+            hostid: "{{ item.0.hostid }}"
+            name: "{{ item.1.name }}"
+            key_: "{{ item.1.key }}"
+            type: 2
+            value_type: "{{ item.1.value_type }}"
+            description: "{{ item.1.description }}"
+            history: 90d
+          id: 1
+      loop: "{{ claude_audit_host_lookup.json.result | product(claude_audit_items) | list }}"
+      loop_control:
+        label: "{{ item.0.host }} {{ item.1.key }}"
+      when: (item.0.hostid ~ '|' ~ item.1.key) not in claude_audit_existing
+      register: claude_audit_item_create
+      # A failed request's error text can carry the Authorization header (see the token's
+      # rotation notes in host_vars/zabbix.home.lan.yml).
+      no_log: true
+      changed_when: claude_audit_item_create.json.result is defined
+      failed_when: claude_audit_item_create.json is not defined or claude_audit_item_create.json.error is defined
 
-    - name: Create Claude Access Audit Status item
-      community.zabbix.zabbix_item:
-        server_url: "{{ zabbix_server_url }}"
-        login_user: "{{ zabbix_api_user }}"
-        login_password: "{{ zabbix_api_cred }}"
-        validate_certs: false
-        name: "Claude Access Audit Status"
-        key: "homelab.claude.access.audit"
-        host_name: "{{ zabbix_host }}"
-        type: trapper
-        value_type: text
-        description: "Overall status of Claude access audit (PASSED/FAILED)"
-        state: present
-      tags: [zabbix, items]
-
-    - name: Create Claude Access Audit Violations item
-      community.zabbix.zabbix_item:
-        server_url: "{{ zabbix_server_url }}"
-        login_user: "{{ zabbix_api_user }}"
-        login_password: "{{ zabbix_api_cred }}"
-        validate_certs: false
-        name: "Claude Access Audit Violations"
-        key: "homelab.claude.access.audit.violations"
-        host_name: "{{ zabbix_host }}"
-        type: trapper
-        value_type: numeric
-        description: "Number of access control violations found in audit"
-        state: present
-      tags: [zabbix, items]
-
-    - name: Create Claude SSH Restrictions Status item
-      community.zabbix.zabbix_item:
-        server_url: "{{ zabbix_server_url }}"
-        login_user: "{{ zabbix_api_user }}"
-        login_password: "{{ zabbix_api_cred }}"
-        validate_certs: false
-        name: "Claude SSH Key Restrictions Status"
-        key: "homelab.claude.access.audit.ssh_restrictions"
-        host_name: "{{ zabbix_host }}"
-        type: trapper
-        value_type: numeric
-        description: "SSH key restrictions validation (1=OK, 0=FAILED)"
-        state: present
-      tags: [zabbix, items]
-
-    - name: Create Claude Sudoers Status item
-      community.zabbix.zabbix_item:
-        server_url: "{{ zabbix_server_url }}"
-        login_user: "{{ zabbix_api_user }}"
-        login_password: "{{ zabbix_api_cred }}"
-        validate_certs: false
-        name: "Claude Sudoers Configuration Status"
-        key: "homelab.claude.access.audit.sudoers"
-        host_name: "{{ zabbix_host }}"
-        type: trapper
-        value_type: numeric
-        description: "Sudoers rules validation (1=OK, 0=FAILED)"
-        state: present
-      tags: [zabbix, items]
-
-    - name: Report items created
-      debug:
-        msg: |
-          ✓ Zabbix items created successfully!
-
-          Items created:
-            - homelab.claude.access.audit (text)
-            - homelab.claude.access.audit.violations (numeric)
-            - homelab.claude.access.audit.ssh_restrictions (1/0)
-            - homelab.claude.access.audit.sudoers (1/0)
-
-          The audit playbook can now send results to Zabbix.
-      tags: [zabbix, items]
+    - name: Summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ claude_audit_existing | length }} of
+          {{ (claude_audit_zabbix_hosts | length) * (claude_audit_items | length) }}
+          audit items already exist on {{ claude_audit_zabbix_hosts | join(', ') }}.
+          {{ 'Dry run: nothing created.' if ansible_check_mode else '' }}
