@@ -1,0 +1,66 @@
+---
+# Single-run: pending - copy lfoss's ed25519 key pair from cockpit to desktop as ~lfoss/.ssh/id_ed25519_cockpit
+#
+# Lester, 2026-12-06: one lfoss SSH key everywhere = cockpit's ed25519 key
+# (SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk, see keys/lfoss_ed25519.pub), and
+# "copy the key from cockpit to desktop" so lfoss can log in from desktop with it too.
+#
+# Installed under a NEW name, never over desktop's own ~/.ssh/id_ed25519 (a different key that
+# may be in use elsewhere, e.g. GitHub). desktop's ~/.ssh/config selects it for lfoss logins.
+# The private key travels cockpit -> Ansible memory -> desktop; every task touching it is
+# no_log so it never reaches a terminal, log or transcript. force: false: an existing file is
+# never overwritten.
+#
+# Usage:
+#   ansible-playbook playbooks/once-copy-lfoss-cockpit-key-to-desktop.yml --check
+#   ansible-playbook playbooks/once-copy-lfoss-cockpit-key-to-desktop.yml
+# Rollback: rm ~lfoss/.ssh/id_ed25519_cockpit ~lfoss/.ssh/id_ed25519_cockpit.pub on desktop.
+
+- name: Read lfoss's key pair on cockpit
+  hosts: cockpit.home.lan
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Read the private key
+      ansible.builtin.slurp:
+        src: /home/lfoss/.ssh/id_ed25519
+      register: lfoss_cockpit_private
+      no_log: true
+
+    - name: Read the public key
+      ansible.builtin.slurp:
+        src: /home/lfoss/.ssh/id_ed25519.pub
+      register: lfoss_cockpit_public
+
+    - name: Refuse if the public key is not the one in keys/lfoss_ed25519.pub
+      ansible.builtin.assert:
+        that: >-
+          (lfoss_cockpit_public.content | b64decode | trim).split()[1]
+          == (lookup('file', playbook_dir ~ '/../keys/lfoss_ed25519.pub') | trim).split()[1]
+        fail_msg: cockpit's ~lfoss/.ssh/id_ed25519.pub is not keys/lfoss_ed25519.pub; not copying.
+
+- name: Install it on desktop
+  hosts: desktop.home.lan
+  gather_facts: false
+  become: true
+  vars:
+    src: "{{ hostvars['cockpit.home.lan'] }}"
+  tasks:
+    - name: Install the private key as id_ed25519_cockpit
+      ansible.builtin.copy:
+        dest: /home/lfoss/.ssh/id_ed25519_cockpit
+        content: "{{ src.lfoss_cockpit_private.content | b64decode }}"
+        owner: lfoss
+        group: lfoss
+        mode: "0600"
+        force: false
+      no_log: true
+
+    - name: Install the public key as id_ed25519_cockpit.pub
+      ansible.builtin.copy:
+        dest: /home/lfoss/.ssh/id_ed25519_cockpit.pub
+        content: "{{ src.lfoss_cockpit_public.content | b64decode }}"
+        owner: lfoss
+        group: lfoss
+        mode: "0644"
+        force: false
