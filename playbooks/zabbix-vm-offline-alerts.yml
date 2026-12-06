@@ -27,24 +27,27 @@
 #    copies on pve-router.home.lan), because an inherited prototype's
 #    expression cannot be changed on the host.
 #
-# 2. Server-side ICMP reachability per guest, High after 3 missed polls.
+# 2. Server-side TCP port check per guest, High after 3 missed polls.
 #
 #    Catches the case the Proxmox status cannot: a guest that is wedged while
-#    Proxmox still reports it "running". Same pattern as
-#    zabbix-opnsense-wan-gateway-monitoring.yml: an icmpping[<ip>] Simple
-#    check polled by the Zabbix server itself (no agent involved), 1m delay,
-#    trigger max(...,#3)=0 at High.
+#    Proxmox still reports it "running". A port check (rather than ICMP) tests
+#    that the guest's main service actually answers, not just its IP stack.
+#    net.tcp.service[tcp,<ip>,<port>] Simple check polled by the Zabbix server
+#    itself (no agent involved), 1m delay, trigger max(...,#3)=0 at High -
+#    same shape as zabbix-opnsense-wan-gateway-monitoring.yml.
 #
 #    Each item sits on the guest's own Zabbix host. haos has no Zabbix host
 #    (Home Assistant OS, deliberately outside the inventory - see
 #    inventory.ini), so its item hangs on zabbix.home.lan with a name that
 #    says what it is, rather than inventing a host for one item.
 #
-#    Every IP below answered fping from the Zabbix server (10.0.5.9) on
-#    2026-12-06, 2/2 replies each. The zabbix VM itself is left out (it
-#    cannot usefully ping itself), and pbs is bare metal, not a guest.
+#    Ports: SSH 22 on the Linux guests, 8123 (Home Assistant UI) on haos, 53
+#    (Unbound DNS, what the whole house depends on) on OPNsense - 443 does not
+#    answer on 10.0.5.1 (the web UI is on 8443). Every target below accepted a
+#    TCP connection from the Zabbix server (10.0.5.9) on 2026-12-06. The
+#    zabbix VM itself is left out, and pbs is bare metal, not a guest.
 #
-#    desktop is openclaw_optional (may be powered off on purpose). Its ping
+#    desktop is openclaw_optional (may be powered off on purpose). Its port
 #    trigger will fire while it is off, exactly as its "Not running" trigger
 #    already does. Kept for consistency; flip `enabled: false` on its entry
 #    to create the trigger disabled instead.
@@ -77,19 +80,19 @@
       - rule: "LXC discovery"
         expression: !unsafe 'count(/@TPL@/proxmox.lxc.vmstatus[{#LXC.ID}],10m)>0 and count(/@TPL@/proxmox.lxc.vmstatus[{#LXC.ID}],10m,"eq","running")=0'
 
-    ping_priority: 4          # High
-    ping_targets:
-      - {host: cockpit.home.lan,      ip: 10.0.5.10,   label: cockpit,      enabled: true}
-      - {host: pdm.home.lan,          ip: 10.0.5.8,    label: pdm,          enabled: true}
-      - {host: opnsense.home.lan,     ip: 10.0.5.1,    label: OPNsense LAN, enabled: true}
-      - {host: omv.home.lan,          ip: 10.1.5.2,    label: omv,          enabled: true}
-      - {host: vscode.home.lan,       ip: 10.10.5.2,   label: vscode,       enabled: true}
-      - {host: openclaw.home.lan,     ip: 10.0.5.7,    label: openclaw,     enabled: true}
-      - {host: desktop.home.lan,      ip: 10.10.5.198, label: desktop,      enabled: true}
-      - {host: k8s-master.home.lan,   ip: 10.2.5.2,    label: k8s-master,   enabled: true}
-      - {host: k8s-worker.home.lan,   ip: 10.2.5.3,    label: k8s-worker,   enabled: true}
-      - {host: k8s-worker-2.home.lan, ip: 10.2.5.4,    label: k8s-worker-2, enabled: true}
-      - {host: zabbix.home.lan,       ip: 10.10.5.3,   label: haos,         enabled: true}
+    port_priority: 4          # High
+    port_targets:
+      - {host: cockpit.home.lan,      ip: 10.0.5.10,   port: 22,   label: cockpit,      service: SSH, enabled: true}
+      - {host: pdm.home.lan,          ip: 10.0.5.8,    port: 22,   label: pdm,          service: SSH, enabled: true}
+      - {host: opnsense.home.lan,     ip: 10.0.5.1,    port: 53,   label: OPNsense,     service: DNS, enabled: true}
+      - {host: omv.home.lan,          ip: 10.1.5.2,    port: 22,   label: omv,          service: SSH, enabled: true}
+      - {host: vscode.home.lan,       ip: 10.10.5.2,   port: 22,   label: vscode,       service: SSH, enabled: true}
+      - {host: openclaw.home.lan,     ip: 10.0.5.7,    port: 22,   label: openclaw,     service: SSH, enabled: true}
+      - {host: desktop.home.lan,      ip: 10.10.5.198, port: 22,   label: desktop,      service: SSH, enabled: true}
+      - {host: k8s-master.home.lan,   ip: 10.2.5.2,    port: 22,   label: k8s-master,   service: SSH, enabled: true}
+      - {host: k8s-worker.home.lan,   ip: 10.2.5.3,    port: 22,   label: k8s-worker,   service: SSH, enabled: true}
+      - {host: k8s-worker-2.home.lan, ip: 10.2.5.4,    port: 22,   label: k8s-worker-2, service: SSH, enabled: true}
+      - {host: zabbix.home.lan,       ip: 10.10.5.3,   port: 8123, label: haos,         service: Home Assistant, enabled: true}
 
   tasks:
     # ---- 1. "Not running" prototypes on the vendor template ----------------
@@ -197,8 +200,20 @@
       changed_when: true
       failed_when: tp_update.json is defined and tp_update.json.error is defined
 
-    # ---- 2. per-guest ICMP reachability ------------------------------------
-    - name: Ping - resolve the Zabbix host ids
+    # ---- 2. per-guest TCP port reachability -------------------------------
+    - name: Port - build the wanted items and triggers
+      ansible.builtin.set_fact:
+        port_wanted: >-
+          {%- set out = [] -%}
+          {%- for t in port_targets -%}
+          {%-   set _ = out.append(t | combine({
+                  'key': 'net.tcp.service[tcp,' ~ t.ip ~ ',' ~ t.port ~ ']',
+                  'item_name': t.label ~ ' ' ~ t.service ~ ' (' ~ t.ip ~ ':' ~ t.port ~ ') TCP port reachability',
+                  'trigger_desc': t.label ~ ' ' ~ t.service ~ ' (' ~ t.ip ~ ':' ~ t.port ~ ') is not answering'})) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Port - resolve the Zabbix host ids
       ansible.builtin.uri:
         url: "{{ zabbix_url }}/api_jsonrpc.php"
         method: POST
@@ -209,21 +224,21 @@
           method: host.get
           params:
             output: ["hostid", "host"]
-            filter: {host: "{{ ping_targets | map(attribute='host') | unique | list }}"}
+            filter: {host: "{{ port_targets | map(attribute='host') | unique | list }}"}
           id: 1
-      register: ping_hosts
+      register: port_hosts
       check_mode: false
       no_log: true
       failed_when: >-
-        ping_hosts.json.error is defined
-        or (ping_hosts.json.result | default([]) | length)
-           != (ping_targets | map(attribute='host') | unique | list | length)
+        port_hosts.json.error is defined
+        or (port_hosts.json.result | default([]) | length)
+           != (port_targets | map(attribute='host') | unique | list | length)
 
-    - name: Ping - map host names to ids
+    - name: Port - map host names to ids
       ansible.builtin.set_fact:
-        ping_hostids: "{{ ping_hosts.json.result | items2dict(key_name='host', value_name='hostid') }}"
+        port_hostids: "{{ port_hosts.json.result | items2dict(key_name='host', value_name='hostid') }}"
 
-    - name: Ping - read existing icmpping items
+    - name: Port - read existing net.tcp.service items
       ansible.builtin.uri:
         url: "{{ zabbix_url }}/api_jsonrpc.php"
         method: POST
@@ -234,17 +249,17 @@
           method: item.get
           params:
             output: ["itemid", "key_"]
-            hostids: "{{ ping_hostids.values() | list }}"
+            hostids: "{{ port_hostids.values() | list }}"
             selectHosts: ["host"]
-            search: {key_: "icmpping["}
+            search: {key_: "net.tcp.service["}
             startSearch: true
           id: 1
-      register: ping_items
+      register: port_items
       check_mode: false
       no_log: true
-      failed_when: ping_items.json.error is defined
+      failed_when: port_items.json.error is defined
 
-    - name: Ping - read existing triggers on those hosts
+    - name: Port - read existing triggers on those hosts
       ansible.builtin.uri:
         url: "{{ zabbix_url }}/api_jsonrpc.php"
         method: POST
@@ -255,23 +270,23 @@
           method: trigger.get
           params:
             output: ["triggerid", "description"]
-            hostids: "{{ ping_hostids.values() | list }}"
+            hostids: "{{ port_hostids.values() | list }}"
           id: 1
-      register: ping_triggers
+      register: port_triggers
       check_mode: false
       no_log: true
-      failed_when: ping_triggers.json.error is defined
+      failed_when: port_triggers.json.error is defined
 
-    - name: Ping - work out what is missing
+    - name: Port - work out what is missing
       ansible.builtin.set_fact:
         have_item_keys: >-
-          {{ ping_items.json.result
+          {{ port_items.json.result
              | map(attribute='hosts') | map('first') | map(attribute='host')
-             | zip(ping_items.json.result | map(attribute='key_'))
+             | zip(port_items.json.result | map(attribute='key_'))
              | map('join', '|') | list }}
-        have_trigger_descs: "{{ ping_triggers.json.result | map(attribute='description') | list }}"
+        have_trigger_descs: "{{ port_triggers.json.result | map(attribute='description') | list }}"
 
-    - name: Ping - create the missing icmpping items
+    - name: Port - create the missing items
       ansible.builtin.uri:
         url: "{{ zabbix_url }}/api_jsonrpc.php"
         method: POST
@@ -281,29 +296,30 @@
           jsonrpc: "2.0"
           method: item.create
           params:
-            hostid: "{{ ping_hostids[item.host] }}"
-            name: "{{ item.label }} ({{ item.ip }}) ICMP reachability"
-            key_: "icmpping[{{ item.ip }}]"
+            hostid: "{{ port_hostids[item.host] }}"
+            name: "{{ item.item_name }}"
+            key_: "{{ item.key }}"
             type: 3        # Simple check - polled by the Zabbix server itself
-            value_type: 3  # numeric unsigned (icmpping returns 0/1)
+            value_type: 3  # numeric unsigned (net.tcp.service returns 0/1)
             delay: "1m"
             description: >-
-              1 = {{ item.label }} ({{ item.ip }}) answered ICMP on the last poll,
-              0 = it did not. Pinged by the Zabbix server directly, so this
-              still reports a guest that is wedged while Proxmox says running.
+              1 = {{ item.label }} accepted a TCP connection on {{ item.ip }}:{{ item.port }}
+              ({{ item.service }}) on the last poll, 0 = it did not. Checked by
+              the Zabbix server directly, so this still reports a guest that is
+              wedged while Proxmox says running.
             tags:
               - {tag: "component", value: "vm-reachability"}
               - {tag: "target", value: "{{ item.label }}"}
           id: 1
       register: item_create
-      loop: "{{ ping_targets }}"
-      loop_control: {label: "{{ item.host }} icmpping[{{ item.ip }}]"}
-      when: (item.host ~ '|icmpping[' ~ item.ip ~ ']') not in have_item_keys
+      loop: "{{ port_wanted }}"
+      loop_control: {label: "{{ item.host }} {{ item.key }}"}
+      when: (item.host ~ '|' ~ item.key) not in have_item_keys
       no_log: true
       changed_when: item_create.json is defined and item_create.json.result is defined
       failed_when: item_create.json is defined and item_create.json.error is defined
 
-    - name: Ping - create the missing triggers
+    - name: Port - create the missing triggers
       ansible.builtin.uri:
         url: "{{ zabbix_url }}/api_jsonrpc.php"
         method: POST
@@ -313,11 +329,11 @@
           jsonrpc: "2.0"
           method: trigger.create
           params:
-            description: "{{ item.label }} ({{ item.ip }}) is unreachable by ICMP"
+            description: "{{ item.trigger_desc }}"
             # Three consecutive failed polls (three minutes at 1m), same as
             # the WAN gateway and MetalLB VIP triggers.
-            expression: "max(/{{ item.host }}/icmpping[{{ item.ip }}],#3)=0"
-            priority: "{{ ping_priority }}"
+            expression: "max(/{{ item.host }}/{{ item.key }},#3)=0"
+            priority: "{{ port_priority }}"
             status: "{{ 0 if item.enabled else 1 }}"
             manual_close: 0
             tags:
@@ -325,9 +341,9 @@
               - {tag: "target", value: "{{ item.label }}"}
           id: 1
       register: trigger_create
-      loop: "{{ ping_targets }}"
-      loop_control: {label: "{{ item.label }} ({{ item.ip }})"}
-      when: (item.label ~ ' (' ~ item.ip ~ ') is unreachable by ICMP') not in have_trigger_descs
+      loop: "{{ port_wanted }}"
+      loop_control: {label: "{{ item.trigger_desc }}"}
+      when: item.trigger_desc not in have_trigger_descs
       no_log: true
       changed_when: trigger_create.json is defined and trigger_create.json.result is defined
       failed_when: trigger_create.json is defined and trigger_create.json.error is defined
@@ -338,5 +354,5 @@
       ansible.builtin.debug:
         msg:
           - "{{ 'WOULD ' if ansible_check_mode else '' }}update {{ tp_pending | length }} template prototype(s): {{ tp_pending | map(attribute='rule') | join(', ') or 'none' }}"
-          - "{{ 'WOULD ' if ansible_check_mode else '' }}create icmpping items: {{ (ping_targets | map(attribute='host') | zip(ping_targets | map(attribute='ip')) | map('join', '|icmpping[') | map('regex_replace', '$', ']') | reject('in', have_item_keys) | list) | join(', ') or 'none' }}"
-          - "{{ 'WOULD ' if ansible_check_mode else '' }}create triggers: {{ (ping_targets | map(attribute='label') | zip(ping_targets | map(attribute='ip')) | map('join', ' (') | map('regex_replace', '$', ') is unreachable by ICMP') | reject('in', have_trigger_descs) | list) | join('; ') or 'none' }}"
+          - "{{ 'WOULD ' if ansible_check_mode else '' }}create items: {{ port_wanted | map(attribute='host') | zip(port_wanted | map(attribute='key')) | map('join', '|') | reject('in', have_item_keys) | list | join(', ') or 'none' }}"
+          - "{{ 'WOULD ' if ansible_check_mode else '' }}create triggers: {{ port_wanted | map(attribute='trigger_desc') | reject('in', have_trigger_descs) | list | join('; ') or 'none' }}"
