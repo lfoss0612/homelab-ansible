@@ -120,7 +120,7 @@
       debug:
         msg: |
           Timer: {{ timer_name }}.timer  Schedule: {{ audit_schedule }}
-          {{ next_run.stdout | default('(dry run: timer not installed yet)') }}
+          {{ '(dry run: timer not installed yet)' if next_run is skipped else next_run.stdout }}
           Manual run: systemctl start {{ timer_name }}.service
           Logs: journalctl -u {{ timer_name }}.service
       tags: [audit, timer, report]
