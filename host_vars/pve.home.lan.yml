@@ -60,13 +60,17 @@ proxmox_qm_config:
       balloon: 12288  # memory 16384
   - vmid: 105   # k8s-worker -- the VM the kernel killed on 2026-08-24
     settings:
-      balloon: 8192   # memory 24576. Pod memory requests sum to 382Mi; RSS
-                       # after its post-crash reboot has stayed under 7G. The
-                       # 24G ceiling is unchanged for whenever it is legitimately
-                       # needed -- this only lowers what the host can reclaim.
+      balloon: 12288  # memory 24576. Was 8192 here (pod memory requests
+                       # summed to 382Mi in 2026-08); the live value had been
+                       # raised to 12288 outside this file by 2026-12-06, and
+                       # that is the value kept (decided 2026-12-06). The 24G
+                       # ceiling is unchanged -- this only sets what the host
+                       # can reclaim.
   - vmid: 109   # vscode
     settings:
       balloon: 2048   # memory 4096
+      onboot: 1       # start with the host; was off, so it stayed down after
+                      # the 2026-12-05 pve reboots until started by hand
   - vmid: 111   # openclaw
     settings:
       balloon: 3072   # memory 8192, RSS was ~2G -- real slack here
