@@ -1,28 +1,34 @@
 ---
-# Setup Systemd Timer for Weekly Claude Access Audits
-#
-# Creates a systemd timer that runs audit-claude-access.yml weekly
-# Logs results to Zabbix and generates alerts on violations
+# Install a systemd timer on the control node that runs playbooks/audit-claude-access.yml weekly
+# (Monday 02:00 UTC). The audit sends its results to the trapper items created by
+# playbooks/setup-claude-audit-zabbix-items.yml -- run that first, or the values are discarded.
 #
 # Usage:
+#   ansible-playbook playbooks/setup-claude-audit-timer.yml --check --diff
 #   ansible-playbook playbooks/setup-claude-audit-timer.yml
-#   ansible-playbook playbooks/setup-claude-audit-timer.yml -l cockpit.home.lan
 #
-# Timer runs every Monday at 2 AM UTC
-# Results sent to Zabbix automatically
+# Fixed 2026-12-06 before its first real run: it targeted the whole [openclaw] group (it must only
+# go on the control node, where /opt/ansible is); the timer had Requires= on its service, so
+# enabling the timer would have started an audit immediately, plus OnBootSec/OnUnitActiveSec
+# schedules on top of the weekly one; the service ran as ansible and then sudo'd to ansible again,
+# and passed audit_hosts=all, which includes the API-managed hosts (their tasks run on the
+# control node itself); and it installed a logrotate rule for a log nothing writes, without
+# missingok, which would make logrotate fail daily.
+#
+# Rollback: systemctl disable --now claude-access-audit.timer; then remove
+# /etc/systemd/system/claude-access-audit.{timer,service} and systemctl daemon-reload.
 
 - name: Setup Claude Access Audit Timer
-  hosts: "{{ audit_timer_hosts | default('openclaw') }}"
+  hosts: "{{ audit_timer_hosts | default('openclaw_control') }}"
   become: true
-  gather_facts: true
+  gather_facts: false
   tags: [audit, timer, claude]
 
   vars:
-    audit_script_dir: /opt/ansible/playbooks
-    audit_playbook: "{{ audit_script_dir }}/audit-claude-access.yml"
+    audit_repo_dir: /opt/ansible
+    audit_playbook: "{{ audit_repo_dir }}/playbooks/audit-claude-access.yml"
     timer_name: claude-access-audit
-    timer_description: "Weekly Claude Code Access Control Audit"
-    audit_schedule: "Mon *-*-* 02:00:00"  # Every Monday at 2 AM UTC
+    audit_schedule: "Mon *-*-* 02:00:00 UTC"
 
   tasks:
     - name: Validate audit playbook exists on control node
@@ -44,25 +50,23 @@
         group: root
         mode: "0644"
         content: |
+          # Managed by Ansible -- playbooks/setup-claude-audit-timer.yml
           [Unit]
-          Description=Claude Access Audit Service
-          Wants={{ timer_name }}.timer
-          Documentation=file:///opt/ansible/docs/claude-access.md
+          Description=Claude access-control audit (playbooks/audit-claude-access.yml)
+          Documentation=file://{{ audit_repo_dir }}/docs/claude-access.md
+          After=network-online.target
+          Wants=network-online.target
 
           [Service]
           Type=oneshot
-          ExecStart=/usr/bin/bash -c 'cd /opt/ansible && sudo -n -u ansible /usr/bin/ansible-playbook -i inventory.ini playbooks/audit-claude-access.yml -e audit_hosts=all'
-          StandardOutput=journal
-          StandardError=journal
-          SyslogIdentifier=claude-audit
-          # Run with minimal permissions
           User=ansible
           Group=ansible
+          # cd first: ansible.cfg (inventory, collections path, vault) is only found from here.
+          WorkingDirectory={{ audit_repo_dir }}
+          ExecStart=/usr/bin/ansible-playbook {{ audit_playbook }}
+          SyslogIdentifier=claude-audit
           TimeoutStartSec=3600
-          # Don't fail if Zabbix is down
-          SuccessExitStatus=0
-          SuccessExitStatus=1
-
+        backup: true
       register: service_created
       tags: [audit, timer, service]
 
@@ -73,24 +77,18 @@
         group: root
         mode: "0644"
         content: |
+          # Managed by Ansible -- playbooks/setup-claude-audit-timer.yml
           [Unit]
-          Description=Weekly Claude Access Audit Timer
-          Documentation=file:///opt/ansible/docs/claude-access.md
-          Requires={{ timer_name }}.service
+          Description=Weekly Claude access-control audit
 
           [Timer]
-          # Run every Monday at 2 AM UTC
           OnCalendar={{ audit_schedule }}
           Persistent=true
           AccuracySec=1min
 
-          # Notification on timer events
-          OnBootSec=5min
-          OnUnitActiveSec=1w
-
           [Install]
           WantedBy=timers.target
-
+        backup: true
       register: timer_created
       tags: [audit, timer]
 
@@ -100,82 +98,29 @@
       when: service_created.changed or timer_created.changed
       tags: [audit, timer, systemd]
 
+    # In a dry run the unit files above were not written, so systemd does not know the timer yet
+    # and this task would fail on a missing unit. Skipped there; the diff above is the preview.
     - name: Enable and start audit timer
       systemd:
         name: "{{ timer_name }}.timer"
         enabled: true
         state: started
-      register: timer_enabled
+      when: not ansible_check_mode
       tags: [audit, timer, systemd]
-
-    - name: Check timer status
-      # lint-check-mode: ignore (reports the timer this play just enabled; a dry run has not)
-      shell: |
-        systemctl status "{{ timer_name }}.timer" || true
-      register: timer_status
-      changed_when: false
-      tags: [audit, timer, status]
 
     - name: Check next scheduled run
       # lint-check-mode: ignore (reports the timer this play just enabled; a dry run has not)
-      shell: |
-        systemctl list-timers "{{ timer_name }}.timer" --no-pager || true
+      command: systemctl list-timers {{ timer_name }}.timer --no-pager
       register: next_run
       changed_when: false
+      failed_when: false
       tags: [audit, timer, status]
 
-    - name: Report timer setup complete
+    - name: Report timer setup
       debug:
         msg: |
-          ✓ Claude Access Audit Timer Configured
-
-          Service: {{ timer_name }}.service
-          Timer: {{ timer_name }}.timer
-          Schedule: {{ audit_schedule }} (Monday 2 AM UTC)
-          Playbook: {{ audit_playbook }}
-
-          Timer Status:
-          {{ timer_status.stdout }}
-
-          Next Scheduled Run:
-          {{ next_run.stdout }}
-
-          Manual trigger:
-          systemctl start {{ timer_name }}.service
-
-          View audit logs:
-          journalctl -u {{ timer_name }}.service -f
+          Timer: {{ timer_name }}.timer  Schedule: {{ audit_schedule }}
+          {{ '(dry run: timer not installed yet)' if next_run is skipped else next_run.stdout }}
+          Manual run: systemctl start {{ timer_name }}.service
+          Logs: journalctl -u {{ timer_name }}.service
       tags: [audit, timer, report]
-
-  post_tasks:
-    - name: Setup log rotation for audit output
-      copy:
-        dest: /etc/logrotate.d/claude-audit
-        owner: root
-        group: root
-        mode: "0644"
-        content: |
-          # Rotate Claude audit logs weekly
-          /var/log/claude-audit.log {
-              weekly
-              rotate 4
-              compress
-              delaycompress
-              notifempty
-              create 0640 root root
-              sharedscripts
-          }
-      tags: [audit, logging]
-
-    - name: Note optional Zabbix webhook integration
-      debug:
-        msg: |
-          OPTIONAL: Configure Zabbix webhook to send alerts on audit violations
-
-          Create a Zabbix media type that POST's to your webhook:
-          - Media Type: Webhook
-          - Script: Send JSON payload with violation details
-          - Trigger: homelab.claude.access.audit.violations > 0
-
-          Then configure a user/group to receive media on that type.
-      tags: [audit, timer, zabbix]

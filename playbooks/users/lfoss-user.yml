@@ -13,6 +13,7 @@
 
     - name: Confirm pve-router before provisioning users
       ansible.builtin.include_tasks: ../tasks/confirm-pve-router.yml
+      tags: always
 
     - name: Ensure lfoss user exists
       ansible.builtin.user:
@@ -28,6 +29,10 @@
         key: "{{ ssh_public_key }}"
         state: present
 
+    # No "Defaults:lfoss !requiretty" line: requiretty is off by default on every distro in
+    # this fleet, and sudo-rs (Ubuntu's default sudo, on zabbix.home.lan) does not know the
+    # setting at all. There it made every sudo call warn "unknown setting 'requiretty'" and
+    # made `visudo -c` report the file invalid, so this task's own validate would have failed.
     - name: Ensure sudoers file for lfoss
       ansible.builtin.copy:
         dest: /etc/sudoers.d/lfoss
@@ -36,8 +41,11 @@
         mode: "0440"
         content: |
           lfoss ALL=(ALL) NOPASSWD:ALL
-          Defaults:lfoss !requiretty
         validate: "visudo -cf %s"
+        backup: true  # /etc/sudoers.d/lfoss.<timestamp>~ -- sudo skips names with '.' or '~'
+      # `--tags sudoers` converges just this file. The key task above currently cannot run:
+      # keys/lfoss_ed25519.pub is not in the repo or on cockpit (found 2026-12-06).
+      tags: [sudoers]
 
     # runuser rather than `become_user: lfoss`: the ansible user's sudoers runas
     # spec excludes lfoss (see ansible-user.yml). The play is already become:yes,

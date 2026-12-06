@@ -15,14 +15,17 @@
 #   ansible-playbook playbooks/audit-claude-access.yml -l pbs.home.lan (audit single host)
 
 - name: Audit Claude Code Access Controls
-  hosts: "{{ audit_hosts | default('openclaw') }}"
+  # [claude_access_controlled]: the hosts the sshd restrictions are deployed to, and the ones
+  # setup-claude-audit-zabbix-items.yml creates items for. Never `all` -- that includes the
+  # API-managed hosts, whose tasks would silently run against the control node.
+  hosts: "{{ audit_hosts | default('claude_access_controlled') }}"
   become: true
   gather_facts: true
   tags: [audit, claude]
 
   vars:
     # Zabbix server and trapper key for audit results
-    zabbix_server: zabbix.home.lan
+    zabbix_server: 10.0.5.9  # by IP, like the other trapper senders in scripts/
     zabbix_port: 10051
     zabbix_key: "homelab.claude.access.audit"
 
@@ -196,52 +199,22 @@
       tags: [audit, claude]
 
   post_tasks:
+    # Sent from the control node (where the play runs and /usr/bin/zabbix_sender is installed),
+    # not from each audited host, which may have no sender at all. -s is the audited host's
+    # inventory name, which is also its Zabbix host name; the items come from
+    # setup-claude-audit-zabbix-items.yml. Under --check nothing is sent.
     - name: Send results to Zabbix (via zabbix_sender)
-      shell: |
-        zabbix_sender -z "{{ zabbix_server }}" -p {{ zabbix_port }} \
-          -s "{{ inventory_hostname }}" \
-          -k "{{ zabbix_key }}" \
-          -v "{{ audit_results.status }}"
-      when:
-        - "'zabbix' in groups"
-        - audit_results is defined
+      command:
+        argv: [zabbix_sender, -z, "{{ zabbix_server }}", -p, "{{ zabbix_port }}", -i, "-"]
+        stdin: |
+          {{ inventory_hostname }} {{ zabbix_key }} {{ audit_results.status }}
+          {{ inventory_hostname }} {{ zabbix_key }}.violations {{ audit_results.violations | length }}
+          {{ inventory_hostname }} {{ zabbix_key }}.ssh_restrictions {{ audit_results.checks.ssh_restrictions_ok | int }}
+          {{ inventory_hostname }} {{ zabbix_key }}.sudoers {{ audit_results.checks.sudoers_ok | int }}
+      delegate_to: localhost
+      become: false
+      when: audit_results is defined
       ignore_errors: true  # Don't fail playbook if Zabbix is down
-      tags: [zabbix, audit]
-
-    - name: Send violation count to Zabbix
-      shell: |
-        zabbix_sender -z "{{ zabbix_server }}" -p {{ zabbix_port }} \
-          -s "{{ inventory_hostname }}" \
-          -k "{{ zabbix_key }}.violations" \
-          -v "{{ audit_results.violations | length }}"
-      when:
-        - "'zabbix' in groups"
-        - audit_results is defined
-      ignore_errors: true
-      tags: [zabbix, audit]
-
-    - name: Send SSH restriction status to Zabbix
-      shell: |
-        zabbix_sender -z "{{ zabbix_server }}" -p {{ zabbix_port }} \
-          -s "{{ inventory_hostname }}" \
-          -k "{{ zabbix_key }}.ssh_restrictions" \
-          -v "{{ (audit_results.checks.ssh_restrictions_ok | int) }}"
-      when:
-        - "'zabbix' in groups"
-        - audit_results is defined
-      ignore_errors: true
-      tags: [zabbix, audit]
-
-    - name: Send sudoers status to Zabbix
-      shell: |
-        zabbix_sender -z "{{ zabbix_server }}" -p {{ zabbix_port }} \
-          -s "{{ inventory_hostname }}" \
-          -k "{{ zabbix_key }}.sudoers" \
-          -v "{{ (audit_results.checks.sudoers_ok | int) }}"
-      when:
-        - "'zabbix' in groups"
-        - audit_results is defined
-      ignore_errors: true
       tags: [zabbix, audit]
 
     - name: Alert on violations (fail if any found)
