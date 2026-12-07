@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# gh, authenticated as the lfoss-homelab-claude GitHub App.
+# Installed on desktop as ~claude/.local/bin/gh (ahead of /usr/bin on claude's PATH) by
+# playbooks/users/claude-desktop-agent.yml. Gets a fresh one-hour token from claude-gh-token.
+set -euo pipefail
+GH_TOKEN=$(/usr/local/bin/claude-gh-token) || exit 1
+export GH_TOKEN
+exec /usr/bin/gh "$@"
