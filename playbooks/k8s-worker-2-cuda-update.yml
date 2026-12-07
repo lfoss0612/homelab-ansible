@@ -5,8 +5,8 @@
 # after a release upgrade (it is part of that checklist). It installs NO CUDA packages itself: the toolkit
 # upgrade is a separate, deliberate step (13.4 to 13.5 was done 2026-12-06 by a once- playbook, see git history).
 #
-#   scripts/run-working-tree.sh playbooks/k8s-worker-2-cuda-update.yml           dry run: nothing is written or downloaded
-#   scripts/run-working-tree.sh --apply playbooks/k8s-worker-2-cuda-update.yml   writes the repo file, refreshes the keyring if needed
+#   scripts/ansible-on-cockpit.sh playbook playbooks/k8s-worker-2-cuda-update.yml           dry run: nothing is written or downloaded
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/k8s-worker-2-cuda-update.yml   writes the repo file, refreshes the keyring if needed
 #
 # Replaces the one-off 2026-08 bump playbooks for the repository part; those two
 # (fix-k8s-worker-2-nvidia.yml; k8s-worker-2-nvidia-latest.yml was deleted after it ran, see git history).

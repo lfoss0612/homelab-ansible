@@ -3,8 +3,8 @@
 # broke on 2026-11-15. Safe to run on any host at any time; it changes nothing.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/post-release-upgrade-check.yml -e check_hosts=k8s-worker.home.lan
-#   scripts/run-working-tree.sh playbooks/post-release-upgrade-check.yml             (every host except opnsense)
+#   scripts/ansible-on-cockpit.sh playbook playbooks/post-release-upgrade-check.yml -e check_hosts=k8s-worker.home.lan
+#   scripts/ansible-on-cockpit.sh playbook playbooks/post-release-upgrade-check.yml             (every host except opnsense)
 #
 # Checks, each reported as ok or PROBLEM with what to do:
 #   release       the codename is what you expect (-e expect_codename=resolute); no half-configured packages

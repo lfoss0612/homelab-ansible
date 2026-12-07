@@ -29,8 +29,8 @@
 # claude-remote-control.yml). If it ever joins the timer, it must take the
 # strict/ignore_unreachable split every fleet play uses.
 #
-#   scripts/run-working-tree.sh playbooks/desktop-vpn-netns.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/desktop-vpn-netns.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/desktop-vpn-netns.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/desktop-vpn-netns.yml
 
 - name: Manage the desktop VPN network namespace
   hosts: desktop.home.lan

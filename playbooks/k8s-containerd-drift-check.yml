@@ -1,7 +1,7 @@
 ---
 # Read-only drift check of the containerd configuration on every RKE2 node, for the 26.04 AppArmor fix
 # (k8s-containerd-apparmor.yml) and the hand-made template trap found on k8s-worker-2 on 2026-11-15.
-#   scripts/run-working-tree.sh playbooks/k8s-containerd-drift-check.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/k8s-containerd-drift-check.yml
 # Per node it reports PROBLEM or ok for:
 #   * the drop-in 10-disable-apparmor.toml exists (Ubuntu resolute nodes only)
 #   * a hand-made config.toml.tmpl, if any, still has the `imports = [...config-v3.toml.d/*.toml]` line,

@@ -2,7 +2,7 @@
 
 The order that worked on 2026-11-15 to 2026-11-18, with the tools built since. Read it top to bottom
 before a cycle; run one step at a time; every step says what to check and what stays a human call.
-Commands use the wrappers (`scripts/run-working-tree.sh` runs the working tree from cockpit, dry run
+Commands use the wrappers (`scripts/ansible-on-cockpit.sh playbook` runs the committed checkout on cockpit, dry run
 unless `--apply`). Nothing is pushed or applied without an explicit go-ahead from whoever owns the
 change. History lives in the vault's incident notes; **this file is the procedure**: fix it when a
 step turns out wrong (see "After the cycle").
@@ -13,9 +13,9 @@ that cannot be undone, non-critical hosts before critical ones, and stop at the 
 ## 0. Look first
 
 ```bash
-scripts/run-working-tree.sh playbooks/fleet-versions.yml          # what is out of date, per component
-scripts/run-working-tree.sh playbooks/zabbix-audit.yml            # monitoring healthy before we change it
-scripts/run-working-tree.sh playbooks/post-release-upgrade-check.yml   # known problems before we add new ones
+scripts/ansible-on-cockpit.sh playbook playbooks/fleet-versions.yml          # what is out of date, per component
+scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-audit.yml            # monitoring healthy before we change it
+scripts/ansible-on-cockpit.sh playbook playbooks/post-release-upgrade-check.yml   # known problems before we add new ones
 (cd ../homelab-gitops && scripts/chart-outdated.py)               # Argo/Helm charts behind, by risk tier
 ```
 
@@ -27,7 +27,7 @@ changes (OS releases, Rancher/RKE2, charts with a MAJOR jump, OpenClaw, Zabbix).
 ## 1. Restore points
 
 ```bash
-scripts/run-working-tree.sh --apply playbooks/pre-change-snapshot.yml -e snapshot_targets=<hosts> -e snapshot_change=<name>
+scripts/ansible-on-cockpit.sh playbook --apply playbooks/pre-change-snapshot.yml -e snapshot_targets=<hosts> -e snapshot_change=<name>
 (cd ../homelab-gitops && scripts/backup-before-upgrade.sh --label <name> --namespaces <ns> --etcd-save --apply)
 ```
 
@@ -39,9 +39,9 @@ listed and Completed. Old `pre-*` snapshots are pruned later with `prune-snapsho
 ## 2. OS patching and reboots (non-critical first)
 
 ```bash
-scripts/run-working-tree.sh playbooks/os-update.yml                         # dry run, then --apply
-scripts/run-working-tree.sh playbooks/fleet-reboot.yml                      # which hosts need a reboot, in order
-scripts/run-working-tree.sh --apply playbooks/fleet-reboot.yml -e reboot_host=<host> -e reboot_go=true
+scripts/ansible-on-cockpit.sh playbook playbooks/os-update.yml                         # dry run, then --apply
+scripts/ansible-on-cockpit.sh playbook playbooks/fleet-reboot.yml                      # which hosts need a reboot, in order
+scripts/ansible-on-cockpit.sh playbook --apply playbooks/fleet-reboot.yml -e reboot_host=<host> -e reboot_go=true
 ```
 
 `os-update.yml` never reboots and excludes pve-router, k8s-worker-2 and the control node by design
@@ -60,9 +60,9 @@ Zabbix, cockpit and 3 of 5 corosync votes), and a pinned boot kernel that should
 ## 3. Release upgrades (only when a release is due)
 
 ```bash
-scripts/run-working-tree.sh playbooks/release-upgrade.yml -e release_host=<host>            # pre-checks
-scripts/run-working-tree.sh --apply playbooks/release-upgrade.yml -e release_host=<host> -e release_go=true
-scripts/run-working-tree.sh playbooks/post-release-upgrade-check.yml -e check_hosts=<host> -e expect_codename=<new>
+scripts/ansible-on-cockpit.sh playbook playbooks/release-upgrade.yml -e release_host=<host>            # pre-checks
+scripts/ansible-on-cockpit.sh playbook --apply playbooks/release-upgrade.yml -e release_host=<host> -e release_go=true
+scripts/ansible-on-cockpit.sh playbook playbooks/post-release-upgrade-check.yml -e check_hosts=<host> -e expect_codename=<new>
 ```
 
 Kubernetes nodes: cordon and drain with `k8s-node-release-upgrade.yml` (one node, control plane last).
@@ -95,9 +95,9 @@ Rancher) one at a time, Argo CD itself last. After a Longhorn chart bump:
 ## 6. OpenClaw
 
 ```bash
-scripts/run-working-tree.sh playbooks/openclaw-bump-rehearsal.yml -e rehearsal_version=<new>   # against a COPY of the state
+scripts/ansible-on-cockpit.sh playbook playbooks/openclaw-bump-rehearsal.yml -e rehearsal_version=<new>   # against a COPY of the state
 # bump openclaw_version (and Node floor if needed) in group_vars/openclaw.yml, commit
-scripts/run-working-tree.sh playbooks/update-openclaw.yml                                       # dry run, then --apply
+scripts/ansible-on-cockpit.sh playbook playbooks/update-openclaw.yml                                       # dry run, then --apply
 ```
 
 Gateway first (it snapshots the VM, migrates state, passes a health gate), then a canary node, then the

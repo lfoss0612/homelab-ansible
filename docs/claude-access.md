@@ -111,12 +111,11 @@ workstation before appending it to `~/.ssh/known_hosts`.
 Verify end to end:
 
 ```bash
-ssh claude@cockpit 'id; cd /opt/ansible && sudo -n -H -u ansible /usr/bin/ansible --version | head -1'
+scripts/ansible-on-cockpit.sh inventory --graph openclaw_control
 ```
 
-`id` must show **no** `sudo` or `wheel` group, and the second command must print a
-version. If `id` shows `sudo`, the sudoers rule is not the only escalation path and
-something else granted it.
+It must print cockpit. `id claude` on cockpit must show **no** `sudo`, `wheel` or `ansible`
+group; if it does, the wrapper is not the only escalation path and something else granted it.
 
 ### 5. Reduce permission prompts
 
@@ -126,29 +125,43 @@ Claude Code generates and honors.
 
 ## Operating
 
-Claude works through this pattern, never as root directly:
+Claude works through `scripts/ansible-on-cockpit.sh` (playbook / probe / inventory / sync),
+never as root directly.
 
-```bash
-ssh claude@cockpit 'cd /opt/ansible && sudo -n -H -u ansible /usr/bin/ansible-playbook playbooks/<play>.yml --check --diff'
+### Committed playbooks only (since 2026-12-07)
+
+Lester's decision ("option 1"): Claude may run only what is committed to `main`. The single
+sudoers rule is
+
+```
+claude ALL=(ansible) NOPASSWD: /usr/local/sbin/claude-ansible
 ```
 
-### Two details that are easy to get wrong
+`/usr/local/sbin/claude-ansible` is a root-owned copy of `scripts/claude-ansible`. It `cd`s to
+`/opt/ansible` itself, and refuses:
 
-**Always `cd /opt/ansible` first.** The sudoers rule permits the root-owned binaries in
-`/usr/bin`, which find `ansible.cfg` only by cwd auto-discovery. An `ssh` one-liner starts
-in `claude`'s home directory, so without the `cd` Ansible silently falls back to the wrong
-inventory and `collections_paths`. It does not error — it just does the wrong thing.
-`sudo` preserves the working directory, so the `cd` carries through.
+- playbooks that are not tracked by git there or have local modifications, and paths outside
+  `playbooks/`;
+- any option outside a short allow list (no `-i`, `--vault-*`, `-u`, `--become-user`,
+  `--private-key`, `--ssh-*-args`, `-M`);
+- extra vars whose name is not an allow-listed run-time switch (targets, confirmations,
+  versions, snapshot names), any `ansible_*` name except `ansible_user=ansible`, and values
+  containing `/`, spaces, quotes or Jinja;
+- ad-hoc `ansible` (only `probe <name>` runs a committed `scripts/probes/<name>.sh`).
 
-**Why the sudoers rule does not point at `/home/ansible/bin/`.** The `ansible` user has
-wrapper scripts there that export `ANSIBLE_CONFIG` and exec the real binary, which would
-make the `cd` unnecessary. They are deliberately excluded: they are mode `775` owned
-`ansible:ansible`, and this playbook puts `claude` in the `ansible` group — so permitting
-them would let `claude` rewrite the very thing `sudo` executes. Pointing the rule at
-root-owned `/usr/bin` binaries keeps its resolved-path guarantee meaningful.
+openclaw has the same rule (`/etc/sudoers.d/openclaw-ansible`, also from `claude-user.yml`) but
+is **dry-run only**: the wrapper reads the caller from `SUDO_USER` (set by sudo, not by the
+caller) and refuses openclaw any playbook run without `--check` (or `--syntax-check`/`--list-*`)
+and `sync`. Applies stay with claude or Lester.
 
-Note also that `Defaults secure_path` in Debian's sudoers means a bare `ansible-playbook`
-under `sudo` always resolves to `/usr/bin`, regardless of anyone's `PATH`.
+`claude` is no longer in the `ansible` group, so it cannot write `/opt/ansible` (which stays
+world-readable). The flow for every change is PR → merge → `sync` → dry run → `--apply`.
+`scripts/test-claude-ansible.sh` tests the allow list.
+
+What this does **not** stop: a committed playbook still runs as root on its targets, and Claude
+operates GitHub with Lester's own login, so "committed" means reviewed only as long as merges
+wait for Lester. That rule is procedural (and enforced by Claude Code's auto-mode classifier),
+not technical.
 
 Audit what it did:
 
@@ -176,7 +189,7 @@ both hosts unchanged. It differs from `claude-user.yml` in what it actually gran
 
 | | cockpit (`claude-user.yml`) | zabbix.home.lan (`claude-user-zabbix.yml`) |
 |---|---|---|
-| Escalates to | `ansible` user, running `ansible`/`ansible-playbook`/`ansible-inventory` | **Nothing — no sudo at all** |
+| Escalates to | `ansible` user, through the `claude-ansible` wrapper (committed playbooks and probes only) | **Nothing — no sudo at all** |
 | Extra group | `ansible` (read `/opt/ansible`) | `zabbix` (read `/var/log/zabbix/zabbix_server.log`, mode `0640 zabbix:zabbix` — no sudo needed for this) |
 | Grants | Effectively full fleet control via reviewed playbooks | Read-only: `zabbix_server.log` via group membership only |
 
@@ -252,7 +265,7 @@ proxy_admin credential.
 
 Both keys are minted directly on the live LiteLLM proxy (UI or API) and placed by
 hand — not by Claude, since Claude has no path to `/etc/ansible-vault-password`
-(its cockpit sudo grant covers only `ansible`/`ansible-playbook`/`ansible-inventory`,
+(its cockpit sudo grant covers only the `claude-ansible` wrapper,
 not `ansible-vault`) and the read-only key is simplest to just set directly.
 
 Operating pattern:
@@ -283,8 +296,8 @@ same way, from cockpit as `ansible`.
 |---|---|---|
 | `claude_hosts` | `cockpit.home.lan` | Where the account is created. Widen only with reason. |
 | `claude_key_from` | `10.10.5.198` | Source-IP restriction on the key. Set to `""` to allow any source — needed if the workstation's DHCP lease moves. |
-| `claude_extra_groups` | `[ansible]` | Read access to `/opt/ansible`. Grants no sudo. |
-| `claude_sudo_commands` | `ansible`, `ansible-playbook`, `ansible-inventory` | Commands permitted as the `ansible` user. Paths are resolved on the target. |
+| `claude_groups` | `[adm, systemd-journal]` | Exact supplementary groups (log reading). Not `ansible`: that made `/opt/ansible` writable. |
+| `claude_ansible_wrapper` | `/usr/local/sbin/claude-ansible` | The one command permitted as the `ansible` user. |
 
 ## Related
 

@@ -10,8 +10,8 @@
 # only Information severity, because it is a to-do and not an outage.
 #
 # Idempotent. Dry run is the wrapper default; apply changes the Zabbix server configuration:
-#   scripts/run-working-tree.sh playbooks/zabbix-fleet-newer-release-item.yml
-#   scripts/run-working-tree.sh --apply playbooks/zabbix-fleet-newer-release-item.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-fleet-newer-release-item.yml
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-fleet-newer-release-item.yml
 #
 # The control role must be redeployed (playbooks/openclaw-automation.yml) for the timer to
 # start sending the value; until then the item exists and simply has no data.

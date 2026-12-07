@@ -4,8 +4,8 @@
 # ran at 83-87C). Default 5m; rollback with -e interval=1m.
 # The item (itemid 75884 on k8s-master.home.lan) is inherited from template item 40014, so
 # the change is made on the TEMPLATE item, the only place Zabbix allows it.
-# Usage: scripts/run-working-tree.sh playbooks/zabbix-kube-state-interval.yml          (dry run)
-#        scripts/run-working-tree.sh --apply playbooks/zabbix-kube-state-interval.yml
+# Usage: scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-kube-state-interval.yml          (dry run)
+#        scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-kube-state-interval.yml
 - name: Set kube.state.metrics poll interval on the template
   hosts: localhost
   gather_facts: false

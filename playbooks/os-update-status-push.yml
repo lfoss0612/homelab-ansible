@@ -2,8 +2,8 @@
 # Report the pending-package count of the 3 k8s nodes to Zabbix by push.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/os-update-status-push.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/os-update-status-push.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/os-update-status-push.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/os-update-status-push.yml
 #
 # Why a push: the 3 nodes run the Zabbix agent as a DaemonSet pod with no apt, so the polled
 # UserParameter used elsewhere cannot count packages there (details in

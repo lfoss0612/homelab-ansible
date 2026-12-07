@@ -18,8 +18,8 @@
 # notification objects (dashboard-only, like the rest).
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/zabbix-nvme-state-monitoring.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/zabbix-nvme-state-monitoring.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-nvme-state-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-nvme-state-monitoring.yml
 
 - name: Alert on NVMe controller state in Zabbix
   hosts: localhost

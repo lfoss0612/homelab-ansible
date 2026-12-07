@@ -13,48 +13,44 @@ that is what makes the change reviewable and survivable across a rebuild. See
 **[docs/execution-model.md](docs/execution-model.md)** for the reasoning, the current
 enforcement gap, and the TODO to close it.
 
-Corollary: **never grant the `openclaw` user sudo** to make a debugging task easier.
+Corollary: **never grant the `openclaw` user sudo** to make a debugging task easier. The one
+sanctioned exception (Lester, 2026-12-07) is on cockpit: openclaw may run the same
+`claude-ansible` wrapper as claude, as the `ansible` user, **dry runs only** (`--check`, probes,
+inventory; the wrapper refuses anything else for openclaw). No root grant, anywhere.
 
 ## Access path
 
-A dedicated `claude` user exists on **cockpit only** (`10.0.5.10`, ssh alias `cockpit`),
-with no `sudo`/`wheel` membership. It escalates via `sudo -u ansible` to exactly three
-binaries — `/usr/bin/ansible`, `ansible-playbook`, `ansible-inventory` — and nothing else.
-Full runbook in [docs/claude-access.md](docs/claude-access.md).
+The `claude` user on cockpit (`10.0.5.10`, ssh alias `cockpit`) has no `sudo`/`wheel`
+membership and is not in the `ansible` group. Its only escalation (since 2026-12-07, Lester's
+"option 1": committed playbooks only) is `sudo -u ansible /usr/local/sbin/claude-ansible`, a
+root-owned copy of [scripts/claude-ansible](scripts/claude-ansible) that runs **committed,
+unmodified** playbooks and probes from `/opt/ansible` and allow-lists every option and `-e`
+switch. Every change therefore goes: PR → merge → `sync` → dry run → `--apply`. There is no
+ad-hoc `ansible` and no running a working tree. Full runbook in
+[docs/claude-access.md](docs/claude-access.md).
 
 **Always connect as `claude@` explicitly** (`ssh claude@cockpit`, never bare `ssh cockpit`).
 `~/.ssh/config` only applies the `id_claude` key under `Match user claude`, so the bare
 alias resolves to the human `lfoss` account. `.claude/settings.json` denies every other
 ssh form; if a command is blocked, fix the command — do not route around the rule.
 
-```bash
-ssh claude@cockpit 'cd /opt/ansible && sudo -n -H -u ansible /usr/bin/ansible-playbook playbooks/<play>.yml --check --diff'
-```
-
-- **Use the committed wrappers instead of inline ssh.** The access hook rejects odd quoting (a
-  stray quote character in a comment is enough), so all quoting lives in scripts:
-  `scripts/run-working-tree.sh` runs a playbook from your uncommitted working tree and cleans up
-  after itself; `scripts/ansible-on-cockpit.sh` runs ad-hoc commands, inventory queries, the committed
-  checkout playbooks, and read-only probes (`scripts/probes/*.sh`, `probe list` shows them). To add
-  a check, add a probe file; never inline `ssh claude@cockpit "<complex command>"`. Under `--check`,
+- **Use the committed wrapper instead of inline ssh.** The access hook rejects odd quoting (a
+  stray quote character in a comment is enough), so all quoting lives in
+  `scripts/ansible-on-cockpit.sh`: `playbook [--apply] playbooks/<play>.yml ...` (dry run unless
+  `--apply`), `probe <name> [pattern]` (committed read-only probes, `probe list` shows them),
+  `inventory --list|--graph|--host`, and `sync`. A new playbook or probe must be merged and synced
+  before it can run. Never inline `ssh claude@cockpit "<complex command>"`. Under `--check`,
   `command` tasks are skipped unless they set `check_mode: false`.
-- **Always `cd /opt/ansible` first.** Without it `ansible.cfg` is never discovered and
-  Ansible silently uses the wrong inventory and collections path. It does not error.
+- **Extra vars are allow-listed** by name in `scripts/claude-ansible` (targets, confirmations,
+  versions, snapshot names); keys naming accounts, groups, keys, sudo, paths or commands are
+  refused, and values may not contain `/`, spaces, quotes or Jinja. A new run-time switch needs a
+  change there (and in `scripts/test-claude-ansible.sh`).
 - **Dry-run first.** `--check --diff` before any real apply.
-- cockpit has no push credentials. To sync its checkout (a bare `git pull` as `claude`
-  fails on `.git/FETCH_HEAD`):
-
-  ```bash
-  sudo -n -H -u ansible ansible localhost -e ansible_become=false \
-    -m git -a 'repo=https://github.com/lfoss0612/homelab-ansible.git dest=/opt/ansible version=main'
-  ```
-
-  **`-e ansible_become=false` is not optional.** `ansible.cfg` sets
-  `[privilege_escalation] become = True`, so without it the git module runs as *root*
-  and every object it writes is root-owned — which is exactly what breaks the next
-  unattended `git pull` as the `ansible` user. Verified 2026-08-02: the plain command
-  left 335 root-owned paths and 52 non-group-writable ones in one run. If you hit it,
-  `playbooks/openclaw-automation.yml` repairs it.
+- **Sync cockpit's checkout with `scripts/ansible-on-cockpit.sh sync`** (fetch + fast-forward of
+  `main`, run as the `ansible` user, never root). cockpit has no push credentials. Anything that
+  writes `/opt/ansible` as *root* leaves root-owned objects that break the next unattended
+  `git pull` (2026-08-02: 335 root-owned paths in one run); `playbooks/openclaw-automation.yml`
+  repairs it.
 
 ## Naming rule: single-run playbooks are `once-<what>.yml`, and are deleted once applied
 

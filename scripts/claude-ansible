@@ -1,0 +1,168 @@
+#!/bin/bash
+# claude-ansible: the ONLY command the claude account may run as the ansible user on cockpit.
+#
+# Lester, 2026-12-07 ("option 1"): Claude runs committed playbooks only. sudoers grants claude
+# exactly `(ansible) NOPASSWD: /usr/local/sbin/claude-ansible`; this script is installed there
+# root:root 0755 by playbooks/users/claude-user.yml, so claude can neither edit it nor write to
+# /opt/ansible (claude is not in the ansible group). Every argument is checked against an allow
+# list before anything runs:
+#
+#   claude-ansible playbook playbooks/<path>.yml [options]
+#       The playbook must be tracked by git in /opt/ansible and unmodified. Options:
+#       --check -C --diff -D -v.. --list-hosts --list-tasks --list-tags --syntax-check
+#       --limit/-l <pattern>  --tags/-t <tags>  --skip-tags <tags>  -e/--extra-vars <key>=<value>
+#       Extra vars: only allow-listed run-time switch names (see extra_var_ok), never ansible_*
+#       except exactly ansible_user=ansible; value has no '/', quotes, spaces or Jinja, so it
+#       can neither name a file outside the repo nor inject a template.
+#   claude-ansible probe <name> [pattern]
+#       Runs the committed scripts/probes/<name>.sh with the script module (read-only probes).
+#   claude-ansible inventory --list|--graph [group]|--host <host> [--vars] [--yaml]
+#   claude-ansible sync
+#       Fast-forwards /opt/ansible to GitHub main (what the weekly timer does).
+#
+# openclaw (Lester, 2026-12-07, "option 1 for now") has the same sudo rule but is DRY-RUN ONLY:
+# a playbook must carry --check (or be --syntax-check / --list-*), and sync is refused. The caller
+# is read from SUDO_USER, which sudo sets itself and the caller cannot override.
+#
+# Not available: ad-hoc /usr/bin/ansible with arbitrary modules, playbooks outside the
+# committed checkout, -i, --vault-*, -u, --become-user, --private-key, --ssh-*-args.
+# CLAUDE_ANSIBLE_TEST=1 (only possible when run directly; sudo resets the environment) prints
+# the command instead of running it, for scripts/test-claude-ansible.sh.
+set -euo pipefail
+
+REPO=/opt/ansible
+[ -n "${CLAUDE_ANSIBLE_TEST_REPO:-}" ] && [ -n "${CLAUDE_ANSIBLE_TEST:-}" ] && REPO="$CLAUDE_ANSIBLE_TEST_REPO"
+PROBES="$REPO/scripts/probes"
+
+caller="${SUDO_USER:-}"
+[ -n "${CLAUDE_ANSIBLE_TEST:-}" ] && caller="${CLAUDE_ANSIBLE_TEST_CALLER:-$caller}"
+dry_run_only=0
+case "$caller" in openclaw) dry_run_only=1 ;; esac
+
+die() { echo "claude-ansible: $*" >&2; exit 2; }
+
+# Defence in depth: sudo already resets the environment.
+for v in $(compgen -e); do case "$v" in ANSIBLE_*) unset "$v" ;; esac; done
+
+run() {
+  if [ -n "${CLAUDE_ANSIBLE_TEST:-}" ]; then printf '%q ' "$@"; echo; exit 0; fi
+  cd "$REPO"
+  exec "$@"
+}
+
+host_pattern_ok() { [[ "$1" =~ ^[A-Za-z0-9._:!,*\&-]+$ ]]; }
+tags_ok()         { [[ "$1" =~ ^[A-Za-z0-9_,-]+$ ]]; }
+# Extra vars override play vars, so a free key would let a committed playbook be bent into
+# something else (e.g. claude_extra_groups=ansible, lfoss_key_files=..., ansible_ssh_executable=).
+# Keys are therefore allow-listed by the run-time switches the playbooks document (targets,
+# confirmations, versions, snapshot names), and anything naming accounts, groups, keys, sudo,
+# credentials, settings or commands is refused first. A new switch needs a change here (a PR).
+extra_var_ok() {
+  local kv="$1" key
+  [ "$kv" = "ansible_user=ansible" ] && return 0
+  [[ "$kv" =~ ^([a-z][a-z0-9_]*)=([A-Za-z0-9._:!,*+-]*)$ ]] || return 1
+  key="${BASH_REMATCH[1]}"
+  case "$key" in
+    ansible_*|claude_*|lfoss_*|*sudo*|*group*|*key*|*cred*|*pass*|*token*|*secret*|*exec*|*cmd*|*command*|*script*|*setting*|*user*|*path*|*file*|*dir*|*url*|*repo*)
+      return 1 ;;
+  esac
+  case "$key" in
+    confirm_*|*_confirm|*_go|*_ok|*_hosts|*_host|*_node|*_target|*_version|*_name|*_vmid|*_vmids) return 0 ;;
+    snapshot_*|reboot_*|rke2_*|k8s_*|release_*|rehearsal_*|rollback*|os_update_*|prune_*|bootstrap_*) return 0 ;;
+    pve_*_kernel|pve_zfs_swap_*|zfs_fire_test*|dns_fire_test*|openclaw_pre_bump_snapshot) return 0 ;;
+    expect_codename|interval|zbx_key_prefix|probe) return 0 ;;
+  esac
+  return 1
+}
+
+tracked_unmodified() {
+  # $1 = path relative to $REPO
+  [ -n "${CLAUDE_ANSIBLE_TEST:-}" ] && { [ -f "$REPO/$1" ]; return; }
+  git -C "$REPO" ls-files --error-unmatch -- "$1" >/dev/null 2>&1 || return 1
+  git -C "$REPO" diff --quiet HEAD -- "$1" || return 1
+}
+
+sub="${1:-}"
+[ -n "$sub" ] || die "usage: claude-ansible playbook|probe|inventory|sync ..."
+shift
+
+case "$sub" in
+  playbook)
+    pb="${1:-}"; [ -n "$pb" ] || die "playbook: give playbooks/<path>.yml"
+    shift
+    [[ "$pb" =~ ^playbooks/[A-Za-z0-9_][A-Za-z0-9_/-]*\.yml$ ]] || die "playbook path not allowed: $pb"
+    [[ "$pb" == *//* ]] && die "playbook path not allowed: $pb"
+    tracked_unmodified "$pb" || die "not a committed, unmodified playbook in $REPO: $pb"
+    args=("$pb")
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --check|-C|--diff|-D|--list-hosts|--list-tasks|--list-tags|--syntax-check) args+=("$1"); shift ;;
+        -v|-vv|-vvv|-vvvv) args+=("$1"); shift ;;
+        --limit|-l)
+          [ $# -ge 2 ] && host_pattern_ok "$2" || die "bad --limit value"
+          args+=(--limit "$2"); shift 2 ;;
+        --tags|-t)
+          [ $# -ge 2 ] && tags_ok "$2" || die "bad --tags value"
+          args+=(--tags "$2"); shift 2 ;;
+        --skip-tags)
+          [ $# -ge 2 ] && tags_ok "$2" || die "bad --skip-tags value"
+          args+=(--skip-tags "$2"); shift 2 ;;
+        -e|--extra-vars)
+          [ $# -ge 2 ] && extra_var_ok "$2" || die "extra var not allowed: ${2:-}"
+          args+=(-e "$2"); shift 2 ;;
+        *) die "option not allowed: $1" ;;
+      esac
+    done
+    if [ "$dry_run_only" -eq 1 ]; then
+      ro=0
+      for a in "${args[@]}"; do
+        case "$a" in --check|-C|--syntax-check|--list-hosts|--list-tasks|--list-tags) ro=1 ;; esac
+      done
+      [ "$ro" -eq 1 ] || die "$caller may only dry-run: add --check"
+    fi
+    run /usr/bin/ansible-playbook "${args[@]}"
+    ;;
+
+  probe)
+    name="${1:-}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "probe: bad name: $name"
+    pattern="${2:-all:!api_managed}"
+    host_pattern_ok "$pattern" || die "probe: bad host pattern"
+    [ $# -le 2 ] || die "probe: takes a name and an optional host pattern"
+    tracked_unmodified "scripts/probes/$name.sh" || die "probe: no committed probe named $name"
+    run /usr/bin/ansible "$pattern" -m ansible.builtin.script -a "$PROBES/$name.sh" -o
+    ;;
+
+  inventory)
+    args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --list|--vars|--yaml) args+=("$1"); shift ;;
+        --graph)
+          args+=(--graph); shift
+          if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+            [[ "$1" =~ ^[A-Za-z0-9_]+$ ]] || die "inventory: bad group"
+            args+=("$1"); shift
+          fi ;;
+        --host)
+          [ $# -ge 2 ] && [[ "$2" =~ ^[A-Za-z0-9.-]+$ ]] || die "inventory: bad host"
+          args+=(--host "$2"); shift 2 ;;
+        *) die "inventory: option not allowed: $1" ;;
+      esac
+    done
+    [ ${#args[@]} -gt 0 ] || die "inventory: give --list, --graph or --host"
+    run /usr/bin/ansible-inventory "${args[@]}"
+    ;;
+
+  sync)
+    [ $# -eq 0 ] || die "sync takes no arguments"
+    [ "$dry_run_only" -eq 0 ] || die "$caller may not sync the checkout"
+    if [ -n "${CLAUDE_ANSIBLE_TEST:-}" ]; then echo "git fetch + ff-only merge of origin/main"; exit 0; fi
+    cd "$REPO"
+    git fetch --quiet origin main
+    git merge --ff-only --quiet FETCH_HEAD
+    git log -1 --format='%H %s'
+    ;;
+
+  *) die "unknown subcommand: $sub" ;;
+esac

@@ -21,7 +21,7 @@ Everything here was learned on 2026-11-15 (Rancher 2.14.3 to 2.15.3, RKE2 v1.36.
 
 ```bash
 kubectl get nodes -o wide                                     # all Ready, versions as expected
-scripts/run-working-tree.sh playbooks/k8s-containerd-drift-check.yml     # AppArmor drop-in, templates, units
+scripts/ansible-on-cockpit.sh playbook playbooks/k8s-containerd-drift-check.yml     # AppArmor drop-in, templates, units
 kubectl get volumes.longhorn.io -n longhorn-system            # none degraded or rebuilding
 kubectl get pods -A --no-headers | awk '$4!="Running" && $4!="Completed"'
 kubectl get nodes -o custom-columns=N:.metadata.name,P:.status.allocatable.pods,U:.status.capacity.pods

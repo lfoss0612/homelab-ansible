@@ -7,8 +7,8 @@
 # accepted by the server and silently discarded.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/pve-rrd-freshness-zabbix-setup.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/pve-rrd-freshness-zabbix-setup.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-rrd-freshness-zabbix-setup.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-rrd-freshness-zabbix-setup.yml
 #
 # Idempotent: every object is looked up before it is created.
 #

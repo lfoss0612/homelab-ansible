@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/ansible-on-cockpit.sh playbook playbooks/prune-snapshots.yml
 #       lists every pre-* snapshot with its age and marks those past the limit. Nothing is deleted.
-#   scripts/run-working-tree.sh --apply playbooks/prune-snapshots.yml \
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/prune-snapshots.yml \
 #       -e prune_older_than_days=14 -e prune_confirm=true -e snapshot_targets=openclaw.home.lan
 #       deletes the pre-* snapshots older than 14 days on those guests.
 #

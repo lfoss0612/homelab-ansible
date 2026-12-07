@@ -5,6 +5,10 @@
 # reachable from here through reviewed playbooks. There is deliberately no `claude`
 # account on the rest of the fleet.
 #
+# Since 2026-12-07 claude runs committed playbooks only: its one sudo rule is the
+# scripts/claude-ansible wrapper (installed as /usr/local/sbin/claude-ansible), and it is no
+# longer in the ansible group, so it cannot write /opt/ansible.
+#
 # Runbook: docs/claude-access.md. Revoke with:
 #   sudo userdel -r claude && sudo rm -f /etc/sudoers.d/claude
 
@@ -26,15 +30,18 @@
     # change doesn't repeat this — desktop is the only host on this VLAN,
     # so the practical exposure is the same as pinning the single IP.
     claude_key_from: "10.10.5.0/24"
-    # Read access to /opt/ansible. Grants NO sudo — claude is not in sudo/wheel.
-    claude_extra_groups:
-      - ansible
-    # Commands claude may run as the `ansible` user. Absolute paths are resolved on the
-    # target below, because sudoers will not accept bare command names.
-    claude_sudo_commands:
-      - ansible
-      - ansible-playbook
-      - ansible-inventory
+    # Exactly these supplementary groups (append: false below). Not `ansible`: membership made
+    # /opt/ansible (group-writable checkout) writable, so claude could edit a playbook and run it.
+    # /opt/ansible is world-readable, so reading needs no group. adm/systemd-journal = log
+    # reading, the same read plane the common role gives claude and openclaw on every host.
+    claude_groups:
+      - adm
+      - systemd-journal
+    # The one command claude may run as the ansible user (Lester, 2026-12-07, "option 1":
+    # committed playbooks only). scripts/claude-ansible checks every argument; see its header.
+    claude_ansible_wrapper: /usr/local/sbin/claude-ansible
+    # openclaw may use the same wrapper, dry runs only (see the openclaw block below).
+    claude_openclaw_ansible: true
 
   tasks:
 
@@ -54,8 +61,8 @@
         name: "{{ claude_user }}"
         shell: /bin/bash
         create_home: true
-        groups: "{{ claude_extra_groups }}"
-        append: true
+        groups: "{{ claude_groups }}"
+        append: false
         comment: "Claude Code automation identity"
 
     - name: Lock the password (key-only login)
@@ -96,26 +103,114 @@
         key_options: "{{ ('from=\"' ~ claude_key_from ~ '\"') if claude_key_from else '' }},no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc"
         exclusive: true
 
-    - name: Resolve absolute paths of the permitted ansible commands
-      ansible.builtin.shell: "command -v {{ item }}"
-      register: claude_cmd_paths
-      loop: "{{ claude_sudo_commands }}"
-      changed_when: false
-      check_mode: false          # must run in --check, or sudoers renders empty
-
-    - name: Install scoped sudoers rule (Ansible as the ansible user, nothing else)
+    - name: Install the claude-ansible wrapper (root-owned, so claude cannot change it)
       ansible.builtin.copy:
-        dest: /etc/sudoers.d/claude
+        src: "{{ playbook_dir }}/../../scripts/claude-ansible"
+        dest: "{{ claude_ansible_wrapper }}"
         owner: root
         group: root
-        mode: "0440"
-        validate: /usr/sbin/visudo -cf %s
-        content: |
-          # Managed by playbooks/users/claude-user.yml — do not edit by hand.
-          {{ claude_user }} ALL=(ansible) NOPASSWD: {{ claude_cmd_paths.results | map(attribute='stdout') | join(', ') }}
-          Defaults:{{ claude_user }} !requiretty
+        mode: "0755"
 
-    - name: Check whether /opt/ansible is readable by the ansible group
+    # Lockout guard: claude reaches cockpit's Ansible only through this rule, so a rule that
+    # sudo rejects would leave Claude with no way to fix it. The block checks the new rule the
+    # way Claude will use it and puts the previous file back if the check fails.
+    - name: Scoped sudoers rule, verified, with rollback
+      block:
+        - name: Install scoped sudoers rule (only the claude-ansible wrapper, as ansible)
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/claude
+            owner: root
+            group: root
+            mode: "0440"
+            validate: /usr/sbin/visudo -cf %s
+            backup: true
+            content: |
+              # Managed by playbooks/users/claude-user.yml -- do not edit by hand.
+              # Committed playbooks only: every argument is checked by {{ claude_ansible_wrapper }}.
+              {{ claude_user }} ALL=(ansible) NOPASSWD: {{ claude_ansible_wrapper }}
+              Defaults:{{ claude_user }} !requiretty
+          register: claude_sudoers_file
+
+        # Uses runuser rather than `become_user: claude`, because becoming an unprivileged
+        # user needs setfacl on the temp files -- see playbooks/bootstrap/install-acl.yml.
+        - name: Verify claude can run the wrapper as ansible
+          # lint-check-mode: ignore (verifies the sudo rule this play just wrote; a dry run has not written it)
+          ansible.builtin.command: >-
+            runuser -u {{ claude_user }} --
+            /usr/bin/sudo -n -H -u ansible {{ claude_ansible_wrapper }} inventory --graph openclaw_control
+          changed_when: false
+          register: claude_sudo_check
+          failed_when: claude_sudo_check.rc != 0 or 'cockpit' not in claude_sudo_check.stdout
+          when: not ansible_check_mode
+
+        - name: Verify claude can no longer run ansible-playbook directly
+          # lint-check-mode: ignore (verifies the sudo rule this play just wrote)
+          ansible.builtin.command: >-
+            runuser -u {{ claude_user }} --
+            /usr/bin/sudo -n -H -u ansible /usr/bin/ansible-playbook --version
+          changed_when: false
+          register: claude_direct_check
+          failed_when: claude_direct_check.rc == 0
+          when: not ansible_check_mode
+      rescue:
+        - name: Put the previous sudoers file back
+          ansible.builtin.copy:
+            src: "{{ claude_sudoers_file.backup_file }}"
+            dest: /etc/sudoers.d/claude
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0440"
+            validate: /usr/sbin/visudo -cf %s
+          when: claude_sudoers_file.backup_file is defined
+
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: "The new claude sudoers rule failed its check and was rolled back: {{ ansible_failed_result.msg | default('') }}"
+
+    # openclaw gets the same wrapper, dry-run only (Lester, 2026-12-07: "openclaw should be able to
+    # run ansible just like claude", then "option 1 for now"). The wrapper reads the caller from
+    # SUDO_USER and, for openclaw, refuses any playbook run without --check and refuses sync.
+    # Separate file from /etc/sudoers.d/openclaw, which the common role removes on every node
+    # (read plane: no root grants for openclaw). This grant is not root: it is the ansible user,
+    # through the wrapper, and ansible's own sudoers excludes running anything as openclaw.
+    - name: openclaw - dry-run-only Ansible through the same wrapper
+      when: claude_openclaw_ansible | bool
+      block:
+        - name: Install the openclaw sudoers rule (the wrapper only, as ansible)
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/openclaw-ansible
+            owner: root
+            group: root
+            mode: "0440"
+            validate: /usr/sbin/visudo -cf %s
+            content: |
+              # Managed by playbooks/users/claude-user.yml -- do not edit by hand.
+              # Dry runs only: {{ claude_ansible_wrapper }} refuses openclaw anything without --check.
+              openclaw ALL=(ansible) NOPASSWD: {{ claude_ansible_wrapper }}
+              Defaults:openclaw !requiretty
+
+        - name: Verify openclaw can query the inventory through the wrapper
+          # lint-check-mode: ignore (verifies the sudo rule this play just wrote)
+          ansible.builtin.command: >-
+            runuser -u openclaw --
+            /usr/bin/sudo -n -H -u ansible {{ claude_ansible_wrapper }} inventory --graph openclaw_control
+          changed_when: false
+          register: openclaw_sudo_check
+          failed_when: openclaw_sudo_check.rc != 0 or 'cockpit' not in openclaw_sudo_check.stdout
+          when: not ansible_check_mode
+
+        - name: Verify the wrapper refuses openclaw anything but a dry run
+          # lint-check-mode: ignore (verifies the sudo rule this play just wrote)
+          ansible.builtin.command: >-
+            runuser -u openclaw --
+            /usr/bin/sudo -n -H -u ansible {{ claude_ansible_wrapper }} sync
+          changed_when: false
+          register: openclaw_sync_check
+          failed_when: openclaw_sync_check.rc == 0 or 'may not sync' not in openclaw_sync_check.stderr
+          when: not ansible_check_mode
+
+    - name: Check whether /opt/ansible is world-readable
       ansible.builtin.stat:
         path: /opt/ansible
       register: opt_ansible
@@ -126,28 +221,7 @@
         msg: >-
           /opt/ansible mode={{ opt_ansible.stat.mode }}
           group={{ opt_ansible.stat.gr_name }} —
-          {{ 'group-readable, claude can inspect it'
-             if opt_ansible.stat.rgrp
-             else 'NOT group-readable; claude will read the repo over NFS instead' }}
+          {{ 'world-readable, claude can inspect it (and, outside the ansible group, not write it)'
+             if opt_ansible.stat.roth
+             else 'NOT world-readable; claude cannot read the checkout' }}
       when: opt_ansible.stat.exists
-
-    # Uses runuser rather than `become_user: claude`, because becoming an unprivileged
-    # user needs setfacl on the temp files — see playbooks/bootstrap/install-acl.yml.
-    # Absolute paths throughout: runuser gives a minimal PATH, and the sudoers rule
-    # matches on the resolved binary path.
-    - name: Verify claude can escalate to the ansible user
-      # lint-check-mode: ignore (verifies the sudo rule this play just wrote; a dry run has not written it)
-      ansible.builtin.command: >-
-        runuser -u {{ claude_user }} --
-        /usr/bin/sudo -n -H -u ansible
-        {{ claude_cmd_paths.results
-           | selectattr('item', 'equalto', 'ansible')
-           | map(attribute='stdout') | first }} --version
-      changed_when: false
-      register: claude_sudo_check
-      failed_when: claude_sudo_check.rc != 0
-
-    - name: Report escalation check
-      ansible.builtin.debug:
-        msg: "claude -> ansible OK: {{ claude_sudo_check.stdout_lines[0] }}"
-      when: claude_sudo_check.stdout_lines is defined and claude_sudo_check.stdout_lines | length > 0

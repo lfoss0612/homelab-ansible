@@ -2,8 +2,8 @@
 # Deploy pvestatd RRD freshness monitoring to the Proxmox nodes.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/pve-rrd-freshness-monitor.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/pve-rrd-freshness-monitor.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-rrd-freshness-monitor.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-rrd-freshness-monitor.yml
 #
 # homelab-vault TODO.md hardening item 5: when pvestatd or rrdcached hangs, the
 # Proxmox graphs flatline and nothing alerts. A root timer runs

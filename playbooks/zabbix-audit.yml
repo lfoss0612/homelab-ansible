@@ -3,7 +3,7 @@
 # Zabbix or agent upgrade and at the start of any update cycle.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/zabbix-audit.yml                 (uncommitted changes)
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-audit.yml                 (uncommitted changes)
 #   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-audit.yml      (committed checkout)
 #
 # It asks the Zabbix API (token from hostvars['zabbix.home.lan'], like every other zabbix-*

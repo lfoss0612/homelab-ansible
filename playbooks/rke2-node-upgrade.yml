@@ -3,9 +3,9 @@
 # hung on Longhorn's instance-manager PDB on 2026-11-15, so nodes were drained by hand). Control plane
 # first, then workers, one node per run.
 #
-#   scripts/run-working-tree.sh playbooks/rke2-node-upgrade.yml -e rke2_node=k8s-worker.home.lan -e rke2_target=v1.36.7+rke2r1
+#   scripts/ansible-on-cockpit.sh playbook playbooks/rke2-node-upgrade.yml -e rke2_node=k8s-worker.home.lan -e rke2_target=v1.36.7+rke2r1
 #       dry run: pre-checks only
-#   scripts/run-working-tree.sh --apply playbooks/rke2-node-upgrade.yml -e rke2_node=... -e rke2_target=... -e rke2_go=true
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/rke2-node-upgrade.yml -e rke2_node=... -e rke2_target=... -e rke2_go=true
 #   -e rke2_allow_control_plane=true   needed for k8s-master (single etcd: the API is down while it restarts)
 #   -e rke2_force_drain=true           bypass PDBs the graceful drain could not satisfy (an outage for what they protect)
 #
