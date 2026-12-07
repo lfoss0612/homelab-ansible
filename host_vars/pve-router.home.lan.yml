@@ -63,5 +63,8 @@ proxmox_qm_config:
       protection: 1
       tags: "opnsense"
 
-# Owner decision 2026-11-17: do not create the claude automation user here.
-openclaw_manage_claude_user: false
+# Owner decision 2026-11-17 was: no claude automation user here. Reversed 2026-12-07 (Lester:
+# "claude and openclaw should have readonly access to all the hosts"): claude and openclaw get
+# the same read-only login as everywhere else (key from desktop / the openclaw VM, log-reading
+# groups, no sudo). Changes still go through Ansible and git only.
+openclaw_manage_claude_user: true
