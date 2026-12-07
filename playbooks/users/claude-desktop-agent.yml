@@ -1,0 +1,134 @@
+---
+# Prepare the unprivileged `claude` account on desktop to run Claude Code (Lester, 2026-12-07:
+# "I would like claude code to run as the claude account").
+#
+# Why: Claude Code used to run as lfoss on desktop, so it could read everything in lfoss's home
+# (keys, the ansible key backup, tokens) and had lfoss's passwordless sudo. The claude account has
+# no sudo, its groups are adm/systemd-journal only, and /home/lfoss is 0700, so none of that is
+# reachable from it. Changes to desktop then go through Ansible like every other host.
+#
+# What it does (seed only: existing files in ~claude are never overwritten, so re-runs are safe):
+#   - ~claude/.ssh: a COPY of id_claude (+ .pub), ssh config and known_hosts from lfoss. lfoss keeps
+#     its copy until the switch is verified; a later change retires it.
+#   - ~claude/.local/bin/claude: a copy of lfoss's Claude Code binary (it then self-updates).
+#   - ~claude/.claude: CLAUDE.md, settings.json (paths rewritten to /home/claude), hooks, skills,
+#     the status line script, and the memory folder under the new project path.
+#   - ~claude/projects: empty; the repos are cloned once claude has its own GitHub token.
+# Not copied, on purpose: Claude login credentials, ~/.claude.json (MCP servers and their tokens),
+# settings.local.json (stale one-off permissions), history and session files, id_lfoss, id_ed25519.
+#
+# After this play, by hand on desktop, as lfoss (once):
+#   sudo -iu claude          then `claude` and log in, add MCP servers and gh auth as claude
+# Then point playbooks/claude-remote-control.yml at claude (host_vars) and run it.
+#
+# Usage: scripts/ansible-on-cockpit.sh playbook [--apply] playbooks/users/claude-desktop-agent.yml
+
+- name: Seed the claude account on desktop for Claude Code
+  hosts: claude_remote_control
+  become: true
+
+  vars:
+    agent_user: claude
+    agent_home: "/home/{{ agent_user }}"
+    source_home: /home/lfoss
+    source_project_key: -home-lfoss-projects
+    agent_project_key: -home-claude-projects
+
+  tasks:
+    - name: The claude account must already exist (created by the common role)
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ agent_user }}"
+
+    - name: Assert claude has no sudo and is not in a privileged group
+      ansible.builtin.command: id -nG {{ agent_user }}
+      register: agent_groups
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        agent_groups.rc != 0 or
+        (agent_groups.stdout.split() | intersect(['sudo', 'wheel', 'admin', 'lfoss', 'ansible', 'docker', 'lxd', 'libvirt']) | length) > 0
+
+    - name: Directories in claude's home
+      ansible.builtin.file:
+        path: "{{ agent_home }}/{{ item.path }}"
+        state: directory
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: .ssh, mode: "0700" }
+        - { path: .local, mode: "0755" }
+        - { path: .local/bin, mode: "0755" }
+        - { path: .claude, mode: "0700" }
+        - { path: ".claude/projects/{{ agent_project_key }}", mode: "0700" }
+        - { path: projects, mode: "0755" }
+
+    - name: Seed SSH files (copy; lfoss keeps its own until the switch is verified)
+      ansible.builtin.copy:
+        src: "{{ source_home }}/.ssh/{{ item.name }}"
+        dest: "{{ agent_home }}/.ssh/{{ item.name }}"
+        remote_src: true
+        force: false
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: id_claude, mode: "0600" }
+        - { name: id_claude.pub, mode: "0644" }
+        - { name: config, mode: "0600" }
+        - { name: known_hosts, mode: "0600" }
+
+    - name: Seed the Claude Code binary
+      ansible.builtin.copy:
+        src: "{{ source_home }}/.local/bin/claude"
+        dest: "{{ agent_home }}/.local/bin/claude"
+        remote_src: true
+        force: false
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0755"
+
+    - name: Seed Claude Code config files and folders
+      ansible.builtin.copy:
+        src: "{{ source_home }}/.claude/{{ item }}"
+        dest: "{{ agent_home }}/.claude/"
+        remote_src: true
+        force: false
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+      loop:
+        - CLAUDE.md
+        - claude-token-view-statusline.js
+        - hooks
+        - skills
+
+    - name: Seed the memory folder under claude's project path
+      ansible.builtin.copy:
+        src: "{{ source_home }}/.claude/projects/{{ source_project_key }}/memory"
+        dest: "{{ agent_home }}/.claude/projects/{{ agent_project_key }}/"
+        remote_src: true
+        force: false
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+
+    - name: Read lfoss's settings.json
+      ansible.builtin.slurp:
+        src: "{{ source_home }}/.claude/settings.json"
+      register: source_settings
+
+    - name: Seed settings.json with paths pointing at claude's home
+      ansible.builtin.copy:
+        content: "{{ source_settings.content | b64decode | replace(source_home ~ '/', agent_home ~ '/') }}"
+        dest: "{{ agent_home }}/.claude/settings.json"
+        force: false
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0600"
+
+    - name: Check claude cannot read lfoss's home
+      ansible.builtin.command: runuser -u {{ agent_user }} -- test -r {{ source_home }}/.ssh/id_lfoss
+      register: agent_reads_lfoss
+      changed_when: false
+      check_mode: false
+      failed_when: agent_reads_lfoss.rc == 0
