@@ -1,0 +1,87 @@
+---
+# Single-run: pending - copy the new passphrase-protected lfoss key (id_lfoss) from cockpit to desktop and select it in cockpit ssh config
+#
+# Lester, 2026-12-07: replace the unprotected fleet lfoss key (id_ed25519, SHA256:shchjp2...) with a
+# new passphrase-protected one he generated on cockpit as ~lfoss/.ssh/id_lfoss
+# (SHA256:uYDoL9fl5ns8b1SazBMbytTNEgGPmgh/pISuoP/8t9Q, comment lfoss-2026-12).
+#
+# 1. desktop gets the same key pair as ~lfoss/.ssh/id_lfoss(.pub). The private key file is
+#    encrypted with Lester's passphrase; it is still handled only in no_log tasks.
+#    force: false -- never overwrites an existing file.
+# 2. cockpit's ~lfoss/.ssh/config gets a managed block so lfoss logins offer id_lfoss first and
+#    the old id_ed25519 second (needed until stage 2 removes the old key from the fleet).
+# desktop's own ~/.ssh/config is the user's file on the workstation and is edited there.
+#
+# Usage:
+#   ansible-playbook playbooks/once-install-lfoss-id-lfoss.yml --check
+#   ansible-playbook playbooks/once-install-lfoss-id-lfoss.yml
+# Rollback: rm ~lfoss/.ssh/id_lfoss* on desktop; remove the "ANSIBLE MANAGED lfoss identities"
+# block from cockpit ~lfoss/.ssh/config.
+
+- name: Read the new lfoss key pair on cockpit, select it there
+  hosts: cockpit.home.lan
+  gather_facts: false
+  become: true
+  vars:
+    want_fp: "SHA256:uYDoL9fl5ns8b1SazBMbytTNEgGPmgh/pISuoP/8t9Q"
+  tasks:
+    - name: Fingerprint of cockpit ~lfoss/.ssh/id_lfoss.pub
+      ansible.builtin.command: ssh-keygen -lf /home/lfoss/.ssh/id_lfoss.pub
+      register: id_lfoss_fp
+      changed_when: false
+      check_mode: false  # read-only
+
+    - name: Refuse unless it is the key Lester created
+      ansible.builtin.assert:
+        that: id_lfoss_fp.stdout.split()[1] == want_fp
+        fail_msg: "id_lfoss.pub is {{ id_lfoss_fp.stdout }}, expected {{ want_fp }}"
+
+    - name: Read the private key (encrypted with the passphrase)
+      ansible.builtin.slurp:
+        src: /home/lfoss/.ssh/id_lfoss
+      register: id_lfoss_private
+      no_log: true
+
+    - name: Read the public key
+      ansible.builtin.slurp:
+        src: /home/lfoss/.ssh/id_lfoss.pub
+      register: id_lfoss_public
+
+    - name: Select id_lfoss first for lfoss logins from cockpit
+      ansible.builtin.blockinfile:
+        path: /home/lfoss/.ssh/config
+        marker: "# {mark} ANSIBLE MANAGED lfoss identities (homelab-ansible once-install-lfoss-id-lfoss.yml)"
+        block: |
+          Match user lfoss
+              IdentityFile ~/.ssh/id_lfoss
+              IdentityFile ~/.ssh/id_ed25519
+        owner: lfoss
+        group: lfoss
+        mode: "0600"
+        backup: true
+
+- name: Install the key pair on desktop
+  hosts: desktop.home.lan
+  gather_facts: false
+  become: true
+  vars:
+    src: "{{ hostvars['cockpit.home.lan'] }}"
+  tasks:
+    - name: Install the private key as id_lfoss
+      ansible.builtin.copy:
+        dest: /home/lfoss/.ssh/id_lfoss
+        content: "{{ src.id_lfoss_private.content | b64decode }}"
+        owner: lfoss
+        group: lfoss
+        mode: "0600"
+        force: false
+      no_log: true
+
+    - name: Install the public key as id_lfoss.pub
+      ansible.builtin.copy:
+        dest: /home/lfoss/.ssh/id_lfoss.pub
+        content: "{{ src.id_lfoss_public.content | b64decode }}"
+        owner: lfoss
+        group: lfoss
+        mode: "0644"
+        force: false
