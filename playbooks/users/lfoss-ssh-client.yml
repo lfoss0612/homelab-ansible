@@ -1,0 +1,31 @@
+---
+# lfoss's ssh client config on cockpit: a `desktop` alias.
+#
+# Lester, 2026-12-07: `ssh desktop` from cockpit failed. cockpit's resolver knows neither
+# `desktop` nor `desktop.home.lan`, so this maps both names to desktop's address from the
+# inventory (ansible_host). The block is appended at the end of the file: a Host line there
+# ends the `Match user lfoss` block above it, so the identities it sets stay unchanged and still
+# apply to desktop.
+#
+# Usage:
+#   ansible-playbook playbooks/users/lfoss-ssh-client.yml --check --diff
+#   ansible-playbook playbooks/users/lfoss-ssh-client.yml
+# Rollback: delete the marked block (a backup is written next to the file).
+
+- name: lfoss ssh client config on cockpit
+  hosts: cockpit.home.lan
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Alias desktop to its inventory address
+      ansible.builtin.blockinfile:
+        path: /home/lfoss/.ssh/config
+        marker: "# {mark} ANSIBLE MANAGED desktop alias (homelab-ansible playbooks/users/lfoss-ssh-client.yml)"
+        block: |
+          Host desktop desktop.home.lan
+              HostName {{ hostvars['desktop.home.lan'].ansible_host }}
+        owner: lfoss
+        group: lfoss
+        mode: "0600"
+        backup: true
