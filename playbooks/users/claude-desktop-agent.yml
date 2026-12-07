@@ -33,6 +33,16 @@
     source_home: /home/lfoss
     source_project_key: -home-lfoss-projects
     agent_project_key: -home-claude-projects
+    agent_seed_sources:
+      - .local/bin/claude
+      - .claude/CLAUDE.md
+      - .claude/claude-token-view-statusline.js
+      - .claude/hooks
+      - .claude/skills
+      - .claude/settings.json
+      - ".claude/projects/{{ source_project_key }}/memory"
+    # True in a dry run whose folders do not exist yet: copies into them would fail falsely.
+    agent_dirs_pending: "{{ ansible_check_mode and (agent_dirs is changed) }}"
 
   tasks:
     - name: The claude account must already exist (created by the common role)
@@ -63,6 +73,19 @@
         - { path: .claude, mode: "0700" }
         - { path: ".claude/projects/{{ agent_project_key }}", mode: "0700" }
         - { path: projects, mode: "0755" }
+      register: agent_dirs
+
+    # A dry run only pretends to create the folders above, so a copy into one of them fails with
+    # "Destination directory ... does not exist". In a dry run where folders are still missing, the
+    # copies below are skipped and this task checks every source exists instead, so the dry run
+    # still proves there is something to copy and still reaches the final read check.
+    - name: Dry run - check every file to seed exists on the lfoss side
+      ansible.builtin.stat:
+        path: "{{ source_home }}/{{ item }}"
+      loop: "{{ agent_seed_sources }}"
+      register: agent_seed_stat
+      failed_when: not agent_seed_stat.stat.exists
+      when: ansible_check_mode and agent_dirs is changed
 
     - name: Seed SSH files (copy; lfoss keeps its own until the switch is verified)
       ansible.builtin.copy:
@@ -88,6 +111,7 @@
         owner: "{{ agent_user }}"
         group: "{{ agent_user }}"
         mode: "0755"
+      when: not (agent_dirs_pending | bool)
 
     - name: Seed Claude Code config files and folders
       ansible.builtin.copy:
@@ -102,6 +126,7 @@
         - claude-token-view-statusline.js
         - hooks
         - skills
+      when: not (agent_dirs_pending | bool)
 
     - name: Seed the memory folder under claude's project path
       ansible.builtin.copy:
@@ -111,6 +136,7 @@
         force: false
         owner: "{{ agent_user }}"
         group: "{{ agent_user }}"
+      when: not (agent_dirs_pending | bool)
 
     - name: Read lfoss's settings.json
       ansible.builtin.slurp:
@@ -125,6 +151,7 @@
         owner: "{{ agent_user }}"
         group: "{{ agent_user }}"
         mode: "0600"
+      when: not (agent_dirs_pending | bool)
 
     - name: Check claude cannot read lfoss's home
       ansible.builtin.command: runuser -u {{ agent_user }} -- test -r {{ source_home }}/.ssh/id_lfoss
