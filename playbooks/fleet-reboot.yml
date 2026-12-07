@@ -3,11 +3,11 @@
 # this is the step that does, one host per run so the order and the go-ahead stay a human call.
 #
 # Usage (the wrapper runs a dry run unless --apply is given):
-#   scripts/run-working-tree.sh playbooks/fleet-reboot.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/fleet-reboot.yml
 #       no host named: lists every host that needs a reboot, in the order to do them. Read-only.
-#   scripts/run-working-tree.sh playbooks/fleet-reboot.yml -e reboot_host=vscode.home.lan
+#   scripts/ansible-on-cockpit.sh playbook playbooks/fleet-reboot.yml -e reboot_host=vscode.home.lan
 #       dry run: runs the pre-checks only and says what it would do.
-#   scripts/run-working-tree.sh --apply playbooks/fleet-reboot.yml -e reboot_host=vscode.home.lan -e reboot_go=true
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/fleet-reboot.yml -e reboot_host=vscode.home.lan -e reboot_go=true
 #   ... -e reboot_verify_only=true    post-reboot checks only (use after a reboot that took cockpit down)
 #
 # Gates by kind of host (inventory groups):

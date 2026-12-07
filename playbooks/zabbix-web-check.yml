@@ -2,8 +2,8 @@
 # Make sure the Zabbix web frontend can actually start and answer, and fix the one thing that broke it.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/zabbix-web-check.yml           # dry run: reports what is wrong
-#   scripts/run-working-tree.sh --apply playbooks/zabbix-web-check.yml   # enable missing modules, start apache
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-web-check.yml           # dry run: reports what is wrong
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-web-check.yml   # enable missing modules, start apache
 #
 # Why this exists (2026-11-22): the zabbix-apache-conf package shipped with the Ubuntu 26.04 build (7.4.16-2,
 # installed 2026-11-15) serves PHP through PHP-FPM: its /etc/zabbix/apache.conf uses ProxyTimeout and

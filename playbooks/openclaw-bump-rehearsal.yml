@@ -2,7 +2,7 @@
 # Rehearse an OpenClaw version bump on COPIES of the state before touching production.
 #
 # Usage (nothing on the host is changed, so a dry run and a real run do the same thing):
-#   scripts/run-working-tree.sh playbooks/openclaw-bump-rehearsal.yml -e rehearsal_version=2026.12.1
+#   scripts/ansible-on-cockpit.sh playbook playbooks/openclaw-bump-rehearsal.yml -e rehearsal_version=2026.12.1
 #   ... -e rehearsal_hosts=openclaw_gateway,pve.home.lan,k8s-worker.home.lan
 #   ... -e rehearsal_state_tarball=/var/backups/openclaw-state-20261117T204737.tar.gz
 #

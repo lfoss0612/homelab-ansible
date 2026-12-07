@@ -2,9 +2,9 @@
 # Take a named safety snapshot of Proxmox guests before a risky change.
 #
 # Usage (dry run is the default through the wrappers):
-#   scripts/run-working-tree.sh playbooks/pre-change-snapshot.yml \
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pre-change-snapshot.yml \
 #       -e snapshot_targets=openclaw.home.lan -e snapshot_change=openclaw-2026-11-5
-#   scripts/run-working-tree.sh --apply playbooks/pre-change-snapshot.yml \
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pre-change-snapshot.yml \
 #       -e snapshot_targets=k8s_workers -e snapshot_change=os-patch
 #
 # The snapshot is called pre-<snapshot_change>-<YYYYMMDD>. snapshot_targets is an inventory host

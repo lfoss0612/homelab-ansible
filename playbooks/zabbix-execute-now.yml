@@ -3,10 +3,10 @@
 # the same hour instead of waiting for the next hourly poll.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/zabbix-execute-now.yml \
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-execute-now.yml \
 #       -e '{"zbx_hosts": ["desktop.home.lan", "vscode.home.lan"]}' -e zbx_key_prefix=os.update
 #       lists the items it would poll and changes nothing (dry run is the wrapper default).
-#   scripts/run-working-tree.sh --apply playbooks/zabbix-execute-now.yml -e '{"zbx_hosts": [...]}' ...
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-execute-now.yml -e '{"zbx_hosts": [...]}' ...
 #       queues the polls (API task.create, type 6).
 #
 # zbx_hosts is a required list of Zabbix host names (the FQDNs). zbx_key_prefix narrows the items

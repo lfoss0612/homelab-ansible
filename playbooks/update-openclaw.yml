@@ -13,7 +13,7 @@
 # legacy agent database stays a separate opt-in (-e openclaw_migrate_discard_legacy_agent_db=true).
 #
 # Dry run, shows each stage:
-#   scripts/run-working-tree.sh playbooks/update-openclaw.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/update-openclaw.yml
 # One-off path without a commit:
 #   ... -e '{"openclaw_upgrade_path": ["2026.9.7"]}'
 

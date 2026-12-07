@@ -7,8 +7,8 @@
 # after the k8s-master and pve-ai reboots; k8s-master had 8192 from a hand-made file, the workers 128.
 #
 # Idempotent and safe to re-run; changes a sysctl only, no restart.
-#   scripts/run-working-tree.sh playbooks/k8s-inotify-sysctl.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/k8s-inotify-sysctl.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/k8s-inotify-sysctl.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/k8s-inotify-sysctl.yml
 - name: Raise the inotify limits on the Kubernetes nodes
   hosts: k8s
   become: true

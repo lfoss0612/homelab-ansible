@@ -72,21 +72,15 @@ Add to your CI pipeline:
 
 This ensures configuration variables don't silently skip before the playbook runs.
 
-## run-working-tree.sh
+## claude-ansible and test-claude-ansible.sh
 
-Runs a playbook from your local working tree on the control node (cockpit) without
-committing or pushing first. It ships tracked and non-ignored files to a unique
-`/tmp/ansible-run-*` directory on cockpit, points `ansible.cfg` at it, runs
-`ansible-playbook` as the `ansible` user, and always deletes the copy.
-
-```bash
-scripts/run-working-tree.sh playbooks/validate-openclaw.yml --limit desktop.home.lan   # dry run
-scripts/run-working-tree.sh --apply playbooks/update-openclaw.yml --limit openclaw_nodes
-```
-
-Without `--apply` it adds `--check --diff`. `--keep` leaves the copy for debugging. Note that
-`command` tasks are skipped under `--check` unless they set `check_mode: false`, so a dry run
-of a playbook that probes with `command` can fail on an empty result.
+`claude-ansible` is the only command the `claude` account may run as the `ansible` user on
+cockpit (installed root-owned as `/usr/local/sbin/claude-ansible` by
+`playbooks/users/claude-user.yml`, since 2026-12-07). It runs committed, unmodified playbooks and
+probes from `/opt/ansible`, `ansible-inventory --list/--graph/--host`, and a fast-forward `sync` of
+`main`, and allow-lists every option and extra-var name (see its header).
+`test-claude-ansible.sh` checks that allow list locally against a throwaway fake repo; run it after
+any change to the wrapper.
 
 ## lint-check-mode.py
 
@@ -127,16 +121,20 @@ The hook lives in `.git/hooks` (not tracked), so a fresh clone needs the call re
 
 ## ansible-on-cockpit.sh and probes/
 
-Runs ad-hoc Ansible, inventory queries, committed-checkout playbooks and read-only probes through
-cockpit with all quoting inside the script.
+Runs committed-checkout playbooks, read-only probes, inventory queries and the checkout sync
+through cockpit (via `claude-ansible`) with all quoting inside the script.
 
 ```bash
 scripts/ansible-on-cockpit.sh probe list
 scripts/ansible-on-cockpit.sh probe versions            # one line per host: OS, kernel, reboot, node, openclaw, zabbix
 scripts/ansible-on-cockpit.sh probe failed-units k8s_workers
-scripts/ansible-on-cockpit.sh adhoc desktop.home.lan -m command -a "uptime"
+scripts/ansible-on-cockpit.sh playbook playbooks/validate-openclaw.yml --limit desktop.home.lan   # dry run
+scripts/ansible-on-cockpit.sh playbook --apply playbooks/update-openclaw.yml --limit openclaw_nodes
 scripts/ansible-on-cockpit.sh inventory --graph
+scripts/ansible-on-cockpit.sh sync                       # after a merge
 ```
 
 A probe is a small read-only shell script in `scripts/probes/`. Its last stdout line is the host
-result. `adhoc` only allows read-only modules unless you add `--apply`.
+result. A new probe or playbook runs only once it is merged and synced. Without `--apply`,
+`playbook` adds `--check --diff`; `command` tasks are skipped under `--check` unless they set
+`check_mode: false`.

@@ -42,8 +42,8 @@
 #   pbs  systemctl disable --now netconsole-rx.service
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/pve-hang-recovery.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/pve-hang-recovery.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-hang-recovery.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-hang-recovery.yml
 #
 # Fact gathering is off and pve gets no apt, smartctl, nvme or zpool calls: heavy or
 # device-touching I/O on pve is what we are trying not to provoke.

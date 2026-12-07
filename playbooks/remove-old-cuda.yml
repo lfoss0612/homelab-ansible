@@ -2,8 +2,8 @@
 # Remove superseded CUDA toolkits from k8s-worker-2 (the RTX 5090 host), keeping the current one.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/remove-old-cuda.yml                  # dry run
-#   scripts/run-working-tree.sh --apply playbooks/remove-old-cuda.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/remove-old-cuda.yml                  # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/remove-old-cuda.yml
 #
 # Background: every CUDA minor installs side by side (/usr/local/cuda-13.0, -13.3, -13.4, about 17 GB
 # together). /usr/local/cuda is managed by update-alternatives in auto mode and points at the

@@ -14,8 +14,8 @@
 #
 # Rollback: run with -e rollback=true (restores the original single-metric pattern on
 # kube_replicaset_status_replicas, no filter).
-# Usage: scripts/run-working-tree.sh playbooks/zabbix-replicaset-lld-skip-empty.yml   (dry run)
-#        scripts/run-working-tree.sh --apply playbooks/zabbix-replicaset-lld-skip-empty.yml
+# Usage: scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-replicaset-lld-skip-empty.yml   (dry run)
+#        scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-replicaset-lld-skip-empty.yml
 - name: Skip empty ReplicaSets in the kube.replicaset.discovery template rule
   hosts: localhost
   gather_facts: false

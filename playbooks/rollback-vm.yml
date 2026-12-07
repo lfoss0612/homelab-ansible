@@ -8,7 +8,7 @@
 #   scripts/ansible-on-cockpit.sh playbook playbooks/rollback-vm.yml \
 #       -e rollback_target=openclaw.home.lan -e snapshot_name=pre-openclaw-2026-11-5-20261117
 #       shows the guest, the snapshot and what would happen. Changes nothing.
-#   scripts/run-working-tree.sh --apply playbooks/rollback-vm.yml \
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/rollback-vm.yml \
 #       -e rollback_target=openclaw.home.lan -e snapshot_name=<name> -e rollback_confirm=true
 #       shuts the guest down, rolls it back, and starts it again.
 #

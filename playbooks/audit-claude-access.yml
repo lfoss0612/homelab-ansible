@@ -40,9 +40,7 @@
           - no-agent-forwarding
           - no-user-rc
         sudoers:
-          - "{{ claude_user | default('claude') }} ALL=(ansible) NOPASSWD: /usr/bin/ansible"
-          - "{{ claude_user | default('claude') }} ALL=(ansible) NOPASSWD: /usr/bin/ansible-playbook"
-          - "{{ claude_user | default('claude') }} ALL=(ansible) NOPASSWD: /usr/bin/ansible-inventory"
+          - "{{ claude_user | default('claude') }} ALL=(ansible) NOPASSWD: /usr/local/sbin/claude-ansible"
 
       zabbix.home.lan:
         claude_user: claude

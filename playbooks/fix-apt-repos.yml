@@ -4,8 +4,8 @@
 # every repository it does not know, and leaves backups and old copies behind; packages installed from
 # them silently stop updating.
 #
-#   scripts/run-working-tree.sh playbooks/fix-apt-repos.yml -e apt_hosts=k8s-worker-2.home.lan          dry run
-#   scripts/run-working-tree.sh --apply playbooks/fix-apt-repos.yml -e apt_hosts=k8s-worker-2.home.lan
+#   scripts/ansible-on-cockpit.sh playbook playbooks/fix-apt-repos.yml -e apt_hosts=k8s-worker-2.home.lan          dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/fix-apt-repos.yml -e apt_hosts=k8s-worker-2.home.lan
 #
 # What it does, per host (the data is in apt_fix below; hosts not listed get only the tidy-up):
 #   * repoints Zabbix repo files from `noble` to `resolute` (all zabbix*.sources, including disabled ones)

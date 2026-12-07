@@ -2,7 +2,7 @@
 # Read-only version and update report for every SSH-managed host.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/fleet-versions.yml            (uncommitted changes)
+#   scripts/ansible-on-cockpit.sh playbook playbooks/fleet-versions.yml            (uncommitted changes)
 #   scripts/ansible-on-cockpit.sh playbook playbooks/fleet-versions.yml (committed checkout)
 #
 # Collects, per host: OS release, running vs newest installed kernel, reboot-required, the

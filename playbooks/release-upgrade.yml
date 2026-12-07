@@ -4,9 +4,9 @@
 # It does not reboot, drain, or touch Proxmox hosts. Afterwards run post-release-upgrade-check.yml.
 #
 # Usage (one host per run; the wrapper dry-runs unless --apply is given):
-#   scripts/run-working-tree.sh playbooks/release-upgrade.yml -e release_host=zabbix.home.lan
+#   scripts/ansible-on-cockpit.sh playbook playbooks/release-upgrade.yml -e release_host=zabbix.home.lan
 #       pre-checks only, read-only: says exactly what blocks the upgrade
-#   scripts/run-working-tree.sh --apply playbooks/release-upgrade.yml -e release_host=zabbix.home.lan -e release_go=true
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/release-upgrade.yml -e release_host=zabbix.home.lan -e release_go=true
 #       records the baseline, then starts the upgrade as a detached systemd unit and returns
 #
 # Which path runs, from the OS found on the host:
@@ -258,7 +258,7 @@
     - name: OMV, hand over to its own playbook
       ansible.builtin.debug:
         msg: >-
-          Baseline recorded. Now run: scripts/run-working-tree.sh --apply playbooks/omv-release-upgrade.yml
+          Baseline recorded. Now run: scripts/ansible-on-cockpit.sh playbook --apply playbooks/omv-release-upgrade.yml
           --tags run -e omv_release_upgrade_go=true (it repoints the Proxmox client repo and keyring itself).
       when: release_path == 'omv'
 

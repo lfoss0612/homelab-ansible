@@ -49,8 +49,8 @@
 # create is skipped (uri has no check mode); the lookups still run.
 #
 # Usage:
-#   scripts/run-working-tree.sh playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml            # dry run
-#   scripts/run-working-tree.sh --apply playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml
 
 - name: Alert on PBS I/O stalls and stale PBS RRD statistics in Zabbix
   hosts: localhost
