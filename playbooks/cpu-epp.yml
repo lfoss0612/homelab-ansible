@@ -1,0 +1,140 @@
+---
+# Set the CPU energy-performance preference (EPP) on Proxmox hosts that use
+# amd-pstate in active mode, and keep it across reboots.
+#
+# Usage (from the control node):
+#   ansible-playbook playbooks/cpu-epp.yml --check --diff
+#   ansible-playbook playbooks/cpu-epp.yml
+#
+# Driven by `cpu_epp_preference` in host_vars (one of the values listed in
+# /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences
+# under the powersave governor: default, performance, balance_performance,
+# balance_power, power). A host in [proxmox_hosts] without that var is left
+# untouched.
+#
+# Why (2026-12-07): pve (Ryzen 9 7900) ran a Tctl daily average of 80-85 C
+# since at least 2026-11-20 while ~95% idle, flapping the 85 C Zabbix warning.
+# The Proxmox kernel boots amd-pstate with the `performance` governor, which
+# under active mode also pins EPP to `performance`: every short wake-up boosts
+# a core to 5.1-5.4 GHz. Under the `powersave` governor amd-pstate still scales
+# to full boost under real load -- it is not the old ACPI "slowest clock"
+# powersave -- and EPP decides how eagerly it gets there.
+#
+# The governor has to be switched first: while it is `performance`, the kernel
+# refuses any other EPP value (EBUSY) and lists only `performance` as available.
+#
+# Rollback: set cpu_epp_preference to `performance` and re-run (closest to the
+# old behaviour), or `systemctl disable --now cpu-epp.service` and reboot to
+# get the kernel default back exactly.
+
+- name: CPU energy-performance preference
+  hosts: proxmox_hosts
+  become: true
+
+  handlers:
+    - name: systemd_daemon_reload
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: restart_cpu_epp
+      ansible.builtin.systemd_service:
+        name: cpu-epp.service
+        state: restarted
+
+  tasks:
+    - name: Skip hosts with no EPP preference defined
+      ansible.builtin.meta: end_host
+      when: cpu_epp_preference is not defined
+
+    - name: Read the cpufreq driver mode
+      ansible.builtin.slurp:
+        src: /sys/devices/system/cpu/amd_pstate/status
+      register: cpu_epp_pstate_status
+
+    - name: Require amd-pstate in active mode
+      ansible.builtin.assert:
+        that: (cpu_epp_pstate_status.content | b64decode | trim) == 'active'
+        fail_msg: >-
+          {{ inventory_hostname }}: amd_pstate status is
+          '{{ cpu_epp_pstate_status.content | b64decode | trim }}', not 'active';
+          EPP is not settable this way.
+
+    - name: Require a known EPP value
+      ansible.builtin.assert:
+        that: cpu_epp_preference in ['default', 'performance', 'balance_performance', 'balance_power', 'power']
+        fail_msg: "cpu_epp_preference '{{ cpu_epp_preference }}' is not an amd-pstate EPP value."
+
+    - name: Install the EPP script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cpu-epp
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Managed by homelab-ansible playbooks/cpu-epp.yml -- do not edit here.
+          # Governor first: amd-pstate refuses any EPP but `performance` while the
+          # governor is `performance`.
+          set -eu
+          pref="$1"
+          for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+              echo powersave > "$c/scaling_governor"
+              echo "$pref" > "$c/energy_performance_preference"
+          done
+      notify: restart_cpu_epp
+
+    - name: Install the EPP service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cpu-epp.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/cpu-epp.yml -- do not edit here.
+          [Unit]
+          Description=Set CPU governor to powersave and EPP to {{ cpu_epp_preference }}
+          After=sysinit.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/cpu-epp {{ cpu_epp_preference }}
+
+          [Install]
+          WantedBy=multi-user.target
+      notify:
+        - systemd_daemon_reload
+        - restart_cpu_epp
+
+    - name: Enable and start the EPP service
+      ansible.builtin.systemd_service:
+        name: cpu-epp.service
+        enabled: true
+        state: started
+      # The unit does not exist yet on a first --check run.
+      when: not ansible_check_mode
+
+    - name: Flush handlers before reading back
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read back the governor and EPP on every CPU
+      ansible.builtin.shell: |
+        set -eu
+        cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor | sort | uniq -c
+        cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference | sort | uniq -c
+      register: cpu_epp_readback
+      changed_when: false
+      check_mode: false
+
+    - name: Show the result
+      ansible.builtin.debug:
+        var: cpu_epp_readback.stdout_lines
+
+    - name: Verify every CPU took the setting
+      ansible.builtin.assert:
+        that:
+          - cpu_epp_readback.stdout_lines | length == 2
+          - cpu_epp_readback.stdout_lines[0] is search(' powersave$')
+          - cpu_epp_readback.stdout_lines[1] is search(' ' ~ cpu_epp_preference ~ '$')
+        fail_msg: "Not every CPU is on powersave / {{ cpu_epp_preference }}: {{ cpu_epp_readback.stdout_lines }}"
+      when: not ansible_check_mode
