@@ -77,3 +77,11 @@ proxmox_qm_config:
   - vmid: 112   # haos -- home automation; conservative floor
     settings:
       balloon: 3072   # memory 4096
+
+# --- CPU energy-performance preference ----------------------------------------
+#
+# Read by playbooks/cpu-epp.yml (2026-12-07). The kernel default here was the
+# `performance` governor + EPP, which kept the Ryzen 9 7900 at a Tctl daily
+# average of 80-85 C while ~95% idle. `balance_performance` still reaches full
+# boost under load; it just stops boosting on every tiny wake-up.
+cpu_epp_preference: balance_performance
