@@ -12,15 +12,14 @@
     #   keys/lfoss.pub          id_lfoss, passphrase-protected, created by Lester on cockpit
     #                           2026-12-07 (SHA256:uYDoL9fl5ns8b1SazBMbytTNEgGPmgh/pISuoP/8t9Q);
     #                           private key on cockpit and desktop.
-    #   keys/lfoss_ed25519.pub  the previous key (SHA256:shchjp2..., no passphrase). TRANSITION
-    #                           ONLY: stage 2 deletes this entry and the file once Lester has
-    #                           logged in with id_lfoss from cockpit and desktop.
+    # The previous key (SHA256:shchjp2..., no passphrase) was removed 2026-12-07 after Lester
+    # logged in with id_lfoss from cockpit and desktop (see git history for keys/lfoss_ed25519.pub).
     lfoss_key_files:
       - keys/lfoss.pub
-      - keys/lfoss_ed25519.pub
     ssh_public_key: "{% for f in lfoss_key_files %}{{ lookup('file', playbook_dir ~ '/../../' ~ f) | trim }}{{ '' if loop.last else '\n' }}{% endfor %}"
     # Suffix of the one-time authorized_keys backup written before the exclusive change.
-    lfoss_keys_backup_suffix: pre-2026-12-07
+    # Bump it for each key change, or the existing backup is kept (force: false) and none is taken.
+    lfoss_keys_backup_suffix: pre-2026-12-07-stage2
 
   tasks:
 
