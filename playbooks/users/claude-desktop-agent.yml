@@ -18,6 +18,11 @@
 #     the Proxmox/OPNsense tools via the LiteLLM gateway), with lfoss's key (Lester, 2026-12-07:
 #     "can you copy the mcp tokens from lfoss to claude"). Added only if claude lacks that server;
 #     the rest of claude's .claude.json is kept. no_log: the key never appears in output.
+#   - GitHub as the lfoss-homelab-claude GitHub App (Lester, 2026-12-07), not as Lester:
+#     /usr/local/bin/claude-gh-token (scripts/claude-gh-token) turns the App's private key into a
+#     one-hour token; git uses it as credential helper, ~claude/.local/bin/gh wraps gh with it.
+#     The key (~claude/.config/github-app/app.pem) is placed by hand and never in git. Once it is
+#     there, the play checks a token can be had and clones agent_repos into ~claude/projects.
 # Not copied, on purpose: Claude login credentials, the rest of lfoss's ~/.claude.json,
 # settings.local.json (stale one-off permissions), history and session files, id_lfoss, id_ed25519.
 #
@@ -37,6 +42,15 @@
     source_home: /home/lfoss
     source_project_key: -home-lfoss-projects
     agent_project_key: -home-claude-projects
+    # GitHub App used by the claude account (not secret: the private key is what matters).
+    agent_github_app_id: 6098774
+    agent_github_account: lfoss0612
+    agent_git_name: lfoss-homelab-claude[bot]
+    agent_git_email: 366015161+lfoss-homelab-claude[bot]@users.noreply.github.com
+    agent_repos:
+      - homelab-ansible
+      - homelab-vault
+      - homelab-gitops
     # User-scope MCP servers to copy (with their headers, i.e. the key) from lfoss's ~/.claude.json.
     agent_mcp_servers:
       - litellm-infra
@@ -194,6 +208,92 @@
         mode: "0600"
         backup: true
       no_log: true
+
+    - name: Install the GitHub App token helper (root-owned)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/claude-gh-token"
+        dest: /usr/local/bin/claude-gh-token
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: GitHub App config folder
+      ansible.builtin.file:
+        path: "{{ agent_home }}/{{ item }}"
+        state: directory
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0700"
+      loop:
+        - .config
+        - .config/github-app
+
+    - name: GitHub App ID and account (not secret)
+      ansible.builtin.copy:
+        content: "{{ item.value }}\n"
+        dest: "{{ agent_home }}/.config/github-app/{{ item.name }}"
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0600"
+      loop:
+        - { name: app-id, value: "{{ agent_github_app_id }}" }
+        - { name: account, value: "{{ agent_github_account }}" }
+      when: not (agent_dirs_pending | bool)
+
+    - name: gh wrapper that authenticates as the App
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/claude-gh-wrapper"
+        dest: "{{ agent_home }}/.local/bin/gh"
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0755"
+      when: not (agent_dirs_pending | bool)
+
+    - name: git identity and credential helper for claude
+      community.general.ini_file:
+        path: "{{ agent_home }}/.gitconfig"
+        section: "{{ item.section }}"
+        option: "{{ item.option }}"
+        value: "{{ item.value }}"
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0644"
+        no_extra_spaces: false
+      loop:
+        - { section: user, option: name, value: "{{ agent_git_name }}" }
+        - { section: user, option: email, value: "{{ agent_git_email }}" }
+        - { section: 'credential "https://github.com"', option: helper, value: "/usr/local/bin/claude-gh-token --git" }
+
+    - name: Check whether the App's private key has been placed
+      ansible.builtin.stat:
+        path: "{{ agent_home }}/.config/github-app/app.pem"
+      register: agent_app_key
+
+    - name: Check a GitHub token can be had (as claude)
+      ansible.builtin.command: >-
+        runuser -u {{ agent_user }} -- env HOME={{ agent_home }}
+        /usr/local/bin/claude-gh-token
+      register: agent_token_check
+      changed_when: false
+      check_mode: false
+      no_log: true
+      when: agent_app_key.stat.exists and not (agent_dirs_pending | bool)
+
+    - name: Clone the repos into ~claude/projects (as claude, over HTTPS with the App token)
+      ansible.builtin.command: >-
+        runuser -u {{ agent_user }} -- env HOME={{ agent_home }}
+        git clone https://github.com/{{ agent_github_account }}/{{ item }}.git {{ agent_home }}/projects/{{ item }}
+      args:
+        creates: "{{ agent_home }}/projects/{{ item }}/.git"
+      loop: "{{ agent_repos }}"
+      when: agent_app_key.stat.exists and not (agent_dirs_pending | bool)
+
+    - name: Note when the App key is still missing
+      ansible.builtin.debug:
+        msg: >-
+          {{ agent_home }}/.config/github-app/app.pem not found: place the App private key there
+          (owner {{ agent_user }}, 0600) and re-run to check the token and clone the repos.
+      when: not agent_app_key.stat.exists
 
     - name: Check claude cannot read lfoss's home
       ansible.builtin.command: runuser -u {{ agent_user }} -- test -r {{ source_home }}/.ssh/id_lfoss

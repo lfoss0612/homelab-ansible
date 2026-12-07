@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Print a GitHub installation token for the lfoss-homelab-claude GitHub App.
+#
+# Installed on desktop as /usr/local/bin/claude-gh-token by playbooks/users/claude-desktop-agent.yml
+# and used by the claude account only: git (credential helper) and gh (~/.local/bin/gh wrapper)
+# call it whenever they need to talk to GitHub. The token lasts one hour; it is cached in
+# ~/.cache/claude-gh/ (0600) and renewed when less than 10 minutes remain.
+#
+# Reads (owned by the calling user, 0600):
+#   ~/.config/github-app/app.pem      the App's private key (placed by hand, never in git)
+#   ~/.config/github-app/app-id       the App ID (not secret)
+#   ~/.config/github-app/account      the account the App is installed on (default lfoss0612)
+#
+# As a git credential helper (credential.https://github.com.helper = /usr/local/bin/claude-gh-token
+# --git), git calls it with "get" and it answers with username/password lines.
+#
+# The App can push branches and open PRs. It cannot merge to main: the ruleset on main allows
+# only Lester to bypass the pull-request rule.
+set -euo pipefail
+umask 077
+
+cfg="${CLAUDE_GH_APP_DIR:-$HOME/.config/github-app}"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/claude-gh"
+key="$cfg/app.pem"
+api="https://api.github.com"
+
+die() { echo "claude-gh-token: $*" >&2; exit 1; }
+
+git_mode=false
+if [ "${1:-}" = --git ]; then
+  [ "${2:-}" = get ] || exit 0   # store/erase: nothing to do, tokens are not stored by git
+  cat > /dev/null                # git sends the request attributes on stdin
+  git_mode=true
+fi
+
+emit() {
+  if $git_mode; then
+    printf 'username=x-access-token\npassword=%s\n' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+[ -r "$key" ] || die "no private key at $key"
+[ -r "$cfg/app-id" ] || die "no App ID at $cfg/app-id"
+app_id=$(tr -dc '0-9' < "$cfg/app-id")
+[ -n "$app_id" ] || die "empty App ID in $cfg/app-id"
+account=$(cat "$cfg/account" 2>/dev/null || echo lfoss0612)
+
+now=$(date +%s)
+mkdir -p "$cache"
+if [ -s "$cache/token" ] && [ -s "$cache/expires" ]; then
+  if [ $(( $(cat "$cache/expires") - now )) -gt 600 ]; then
+    emit "$(cat "$cache/token")"
+    exit 0
+  fi
+fi
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# App JWT: valid 9 minutes, backdated 60 s for clock skew (GitHub allows at most 10 minutes).
+header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+payload=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$app_id" | b64url)
+sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$key" -binary | b64url)
+jwt="$header.$payload.$sig"
+
+gh_api() {
+  curl -fsS -X "$1" -H "Authorization: Bearer $jwt" \
+    -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$api$2"
+}
+
+inst_id=$(gh_api GET /app/installations | jq -r --arg a "$account" '.[] | select(.account.login == $a) | .id' | head -n1)
+[ -n "$inst_id" ] || die "App $app_id is not installed on $account"
+
+resp=$(gh_api POST "/app/installations/$inst_id/access_tokens")
+token=$(jq -r '.token // empty' <<<"$resp")
+expires=$(jq -r '.expires_at // empty' <<<"$resp")
+[ -n "$token" ] || die "GitHub returned no token"
+
+printf '%s' "$token" > "$cache/token"
+date -d "$expires" +%s > "$cache/expires"
+emit "$token"
