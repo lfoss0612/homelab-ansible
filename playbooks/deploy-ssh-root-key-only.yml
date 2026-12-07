@@ -32,8 +32,8 @@
 
   vars:
     root_key_only_dropin: /etc/ssh/sshd_config.d/05-root-key-only.conf
-    # keys/lfoss_ed25519.pub (cockpit's lfoss ed25519), the one lfoss key on the fleet.
-    lfoss_fleet_key_fp: "SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk"
+    # keys/lfoss.pub (id_lfoss, passphrase-protected, since 2026-12-07), the one lfoss key on the fleet.
+    lfoss_fleet_key_fp: "SHA256:uYDoL9fl5ns8b1SazBMbytTNEgGPmgh/pISuoP/8t9Q"
 
   tasks:
     - name: Confirm pve-router before changing sshd
