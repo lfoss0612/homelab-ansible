@@ -75,9 +75,9 @@
     # After the restart: a fresh Ansible SSH connection proves sshd accepts key logins, and the
     # same guard re-checks lfoss plus root's new effective setting. Skipped in --check (nothing
     # was restarted). Rollback if this fails: rm the drop-in, sshd -t, systemctl restart ssh.
+    # meta tasks ignore `when`; resetting the connection is harmless under --check too.
     - name: Post-check - fresh SSH connection after the restart
       ansible.builtin.meta: reset_connection
-      when: not ansible_check_mode
 
     - name: Post-check - lfoss access unchanged, root key-only
       ansible.builtin.script: ../scripts/ssh-lockout-preflight.sh {{ lfoss_fleet_key_fp }} post
