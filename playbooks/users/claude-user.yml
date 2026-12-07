@@ -40,6 +40,8 @@
     # The one command claude may run as the ansible user (Lester, 2026-12-07, "option 1":
     # committed playbooks only). scripts/claude-ansible checks every argument; see its header.
     claude_ansible_wrapper: /usr/local/sbin/claude-ansible
+    # openclaw may use the same wrapper, dry runs only (see the openclaw block below).
+    claude_openclaw_ansible: true
 
   tasks:
 
@@ -165,6 +167,48 @@
         - name: Stop here
           ansible.builtin.fail:
             msg: "The new claude sudoers rule failed its check and was rolled back: {{ ansible_failed_result.msg | default('') }}"
+
+    # openclaw gets the same wrapper, dry-run only (Lester, 2026-12-07: "openclaw should be able to
+    # run ansible just like claude", then "option 1 for now"). The wrapper reads the caller from
+    # SUDO_USER and, for openclaw, refuses any playbook run without --check and refuses sync.
+    # Separate file from /etc/sudoers.d/openclaw, which the common role removes on every node
+    # (read plane: no root grants for openclaw). This grant is not root: it is the ansible user,
+    # through the wrapper, and ansible's own sudoers excludes running anything as openclaw.
+    - name: openclaw - dry-run-only Ansible through the same wrapper
+      when: claude_openclaw_ansible | bool
+      block:
+        - name: Install the openclaw sudoers rule (the wrapper only, as ansible)
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/openclaw-ansible
+            owner: root
+            group: root
+            mode: "0440"
+            validate: /usr/sbin/visudo -cf %s
+            content: |
+              # Managed by playbooks/users/claude-user.yml -- do not edit by hand.
+              # Dry runs only: {{ claude_ansible_wrapper }} refuses openclaw anything without --check.
+              openclaw ALL=(ansible) NOPASSWD: {{ claude_ansible_wrapper }}
+              Defaults:openclaw !requiretty
+
+        - name: Verify openclaw can query the inventory through the wrapper
+          # lint-check-mode: ignore (verifies the sudo rule this play just wrote)
+          ansible.builtin.command: >-
+            runuser -u openclaw --
+            /usr/bin/sudo -n -H -u ansible {{ claude_ansible_wrapper }} inventory --graph openclaw_control
+          changed_when: false
+          register: openclaw_sudo_check
+          failed_when: openclaw_sudo_check.rc != 0 or 'cockpit' not in openclaw_sudo_check.stdout
+          when: not ansible_check_mode
+
+        - name: Verify the wrapper refuses openclaw anything but a dry run
+          # lint-check-mode: ignore (verifies the sudo rule this play just wrote)
+          ansible.builtin.command: >-
+            runuser -u openclaw --
+            /usr/bin/sudo -n -H -u ansible {{ claude_ansible_wrapper }} sync
+          changed_when: false
+          register: openclaw_sync_check
+          failed_when: openclaw_sync_check.rc == 0 or 'may not sync' not in openclaw_sync_check.stderr
+          when: not ansible_check_mode
 
     - name: Check whether /opt/ansible is world-readable
       ansible.builtin.stat:

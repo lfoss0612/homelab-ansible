@@ -20,6 +20,10 @@
 #   claude-ansible sync
 #       Fast-forwards /opt/ansible to GitHub main (what the weekly timer does).
 #
+# openclaw (Lester, 2026-12-07, "option 1 for now") has the same sudo rule but is DRY-RUN ONLY:
+# a playbook must carry --check (or be --syntax-check / --list-*), and sync is refused. The caller
+# is read from SUDO_USER, which sudo sets itself and the caller cannot override.
+#
 # Not available: ad-hoc /usr/bin/ansible with arbitrary modules, playbooks outside the
 # committed checkout, -i, --vault-*, -u, --become-user, --private-key, --ssh-*-args.
 # CLAUDE_ANSIBLE_TEST=1 (only possible when run directly; sudo resets the environment) prints
@@ -29,6 +33,11 @@ set -euo pipefail
 REPO=/opt/ansible
 [ -n "${CLAUDE_ANSIBLE_TEST_REPO:-}" ] && [ -n "${CLAUDE_ANSIBLE_TEST:-}" ] && REPO="$CLAUDE_ANSIBLE_TEST_REPO"
 PROBES="$REPO/scripts/probes"
+
+caller="${SUDO_USER:-}"
+[ -n "${CLAUDE_ANSIBLE_TEST:-}" ] && caller="${CLAUDE_ANSIBLE_TEST_CALLER:-$caller}"
+dry_run_only=0
+case "$caller" in openclaw) dry_run_only=1 ;; esac
 
 die() { echo "claude-ansible: $*" >&2; exit 2; }
 
@@ -104,6 +113,13 @@ case "$sub" in
         *) die "option not allowed: $1" ;;
       esac
     done
+    if [ "$dry_run_only" -eq 1 ]; then
+      ro=0
+      for a in "${args[@]}"; do
+        case "$a" in --check|-C|--syntax-check|--list-hosts|--list-tasks|--list-tags) ro=1 ;; esac
+      done
+      [ "$ro" -eq 1 ] || die "$caller may only dry-run: add --check"
+    fi
     run /usr/bin/ansible-playbook "${args[@]}"
     ;;
 
@@ -140,6 +156,7 @@ case "$sub" in
 
   sync)
     [ $# -eq 0 ] || die "sync takes no arguments"
+    [ "$dry_run_only" -eq 0 ] || die "$caller may not sync the checkout"
     if [ -n "${CLAUDE_ANSIBLE_TEST:-}" ]; then echo "git fetch + ff-only merge of origin/main"; exit 0; fi
     cd "$REPO"
     git fetch --quiet origin main

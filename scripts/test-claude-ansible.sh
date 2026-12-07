@@ -10,12 +10,13 @@ mkdir -p "$fake/playbooks/users" "$fake/scripts/probes"
 touch "$fake/playbooks/site.yml" "$fake/playbooks/users/lfoss-user.yml" "$fake/scripts/probes/versions.sh"
 
 fails=0
+caller=claude
 check() {
   # $1 = expect (ok|deny), rest = wrapper args
   local expect="$1"; shift
-  if CLAUDE_ANSIBLE_TEST=1 CLAUDE_ANSIBLE_TEST_REPO="$fake" "$wrapper" "$@" >/dev/null 2>&1; then got=ok; else got=deny; fi
+  if CLAUDE_ANSIBLE_TEST=1 CLAUDE_ANSIBLE_TEST_REPO="$fake" CLAUDE_ANSIBLE_TEST_CALLER="$caller" "$wrapper" "$@" >/dev/null 2>&1; then got=ok; else got=deny; fi
   if [ "$got" != "$expect" ]; then
-    echo "FAIL ($expect expected, got $got): $*"; fails=$((fails + 1))
+    echo "FAIL [$caller] ($expect expected, got $got): $*"; fails=$((fails + 1))
   fi
 }
 
@@ -86,5 +87,19 @@ check deny inventory
 check deny adhoc all -m shell -a id
 check deny sync now
 check deny ''
+
+# openclaw: dry runs, probes and inventory only
+caller=openclaw
+check ok   playbook playbooks/site.yml --check --diff
+check ok   playbook playbooks/site.yml -C -l zabbix.home.lan
+check ok   playbook playbooks/site.yml --list-hosts
+check ok   probe versions
+check ok   inventory --list
+check deny playbook playbooks/site.yml
+check deny playbook playbooks/site.yml --diff
+check deny playbook playbooks/site.yml -e reboot_go=true
+check deny sync
+check deny playbook playbooks/site.yml --check -i /tmp/inv
+caller=claude
 
 if [ "$fails" -eq 0 ]; then echo "claude-ansible: all checks passed"; else echo "$fails check(s) failed"; exit 1; fi

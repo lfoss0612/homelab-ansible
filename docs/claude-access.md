@@ -149,6 +149,11 @@ claude ALL=(ansible) NOPASSWD: /usr/local/sbin/claude-ansible
   containing `/`, spaces, quotes or Jinja;
 - ad-hoc `ansible` (only `probe <name>` runs a committed `scripts/probes/<name>.sh`).
 
+openclaw has the same rule (`/etc/sudoers.d/openclaw-ansible`, also from `claude-user.yml`) but
+is **dry-run only**: the wrapper reads the caller from `SUDO_USER` (set by sudo, not by the
+caller) and refuses openclaw any playbook run without `--check` (or `--syntax-check`/`--list-*`)
+and `sync`. Applies stay with claude or Lester.
+
 `claude` is no longer in the `ansible` group, so it cannot write `/opt/ansible` (which stays
 world-readable). The flow for every change is PR → merge → `sync` → dry run → `--apply`.
 `scripts/test-claude-ansible.sh` tests the allow list.

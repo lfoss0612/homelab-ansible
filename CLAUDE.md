@@ -13,7 +13,10 @@ that is what makes the change reviewable and survivable across a rebuild. See
 **[docs/execution-model.md](docs/execution-model.md)** for the reasoning, the current
 enforcement gap, and the TODO to close it.
 
-Corollary: **never grant the `openclaw` user sudo** to make a debugging task easier.
+Corollary: **never grant the `openclaw` user sudo** to make a debugging task easier. The one
+sanctioned exception (Lester, 2026-12-07) is on cockpit: openclaw may run the same
+`claude-ansible` wrapper as claude, as the `ansible` user, **dry runs only** (`--check`, probes,
+inventory; the wrapper refuses anything else for openclaw). No root grant, anywhere.
 
 ## Access path
 
