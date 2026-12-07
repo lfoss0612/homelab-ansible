@@ -10,11 +10,11 @@
 # playbook here rather than left as a local edit.
 #
 # Unlike every other service this repo installs, this one does NOT run as root:
-# it runs as the interactive user `lfoss`, and its ExecStart lives in that
-# user's home (`~/.local/bin/claude`), installed and updated by the Claude Code
-# installer — not by apt, and not by Ansible. So this play asserts the binary is
-# present rather than installing it: a missing binary means Claude Code has not
-# been installed on the host yet, which is a person's job, not this play's.
+# it runs as the unprivileged `claude` account (was `lfoss` until 2026-12-07),
+# its ExecStart lives in that user's home (`~/.local/bin/claude`). The binary is
+# seeded by playbooks/users/claude-desktop-agent.yml and then updates itself, so
+# this play asserts it is present rather than installing it. It also asserts the
+# account has logged in to Claude Code, which only a person can do.
 # Ansible still needs root here, to write into /etc/systemd/system.
 #
 # Targets [claude_remote_control], currently `desktop` alone. desktop is also in
@@ -31,9 +31,13 @@
   vars:
     # Defaults describe desktop. Override in host_vars if a second host ever
     # joins under a different account or projects directory.
-    claude_remote_control_user: lfoss
-    claude_remote_control_workdir: /home/lfoss/projects
-    claude_remote_control_bin: /home/lfoss/.local/bin/claude
+    # Since 2026-12-07 the service runs as the unprivileged claude account, not lfoss (Lester:
+    # "I would like claude code to run as the claude account"). Seed that account first with
+    # playbooks/users/claude-desktop-agent.yml and log claude in to Claude Code once by hand.
+    claude_remote_control_user: claude
+    claude_remote_control_workdir: /home/claude/projects
+    claude_remote_control_bin: /home/claude/.local/bin/claude
+    claude_remote_control_credentials: /home/claude/.claude/.credentials.json
 
   handlers:
     - name: restart_claude_remote_control
@@ -62,6 +66,20 @@
           {{ claude_remote_control_user }} first, then re-run this play.
           Writing the unit anyway would leave systemd restarting a
           status=203/EXEC failure every 10 seconds, forever.
+
+    - name: Check {{ claude_remote_control_user }} is logged in to Claude Code
+      ansible.builtin.stat:
+        path: "{{ claude_remote_control_credentials }}"
+      register: claude_remote_control_login
+      check_mode: false
+
+    - name: Fail loudly when {{ claude_remote_control_user }} has not logged in yet
+      ansible.builtin.assert:
+        that: claude_remote_control_login.stat.exists | default(false)
+        fail_msg: >-
+          {{ claude_remote_control_credentials }} not found. Log in once by hand on
+          {{ inventory_hostname }}: as lfoss run `sudo -iu {{ claude_remote_control_user }}`, then
+          `claude`, and complete the login. Otherwise the service restarts every 10 seconds.
 
     - name: Check the unit's working directory exists
       ansible.builtin.stat:
