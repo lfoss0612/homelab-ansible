@@ -7,11 +7,20 @@
   remote_user: ansible
 
   vars:
-    # The ONE key lfoss logs in with everywhere: lfoss's own ed25519 key on cockpit
-    # (cockpit:~lfoss/.ssh/id_ed25519, SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk).
-    # Decided by Lester 2026-12-06. Path is relative to the repo root, like claude-user.yml;
-    # the old bare 'keys/...' lookup searched playbooks/users/ and never found it.
-    ssh_public_key: "{{ lookup('file', playbook_dir ~ '/../../keys/lfoss_ed25519.pub') }}"
+    # The keys lfoss logs in with everywhere, and nothing else (exclusive below). Paths are
+    # relative to the repo root, like claude-user.yml.
+    #   keys/lfoss.pub          id_lfoss, passphrase-protected, created by Lester on cockpit
+    #                           2026-12-07 (SHA256:uYDoL9fl5ns8b1SazBMbytTNEgGPmgh/pISuoP/8t9Q);
+    #                           private key on cockpit and desktop.
+    #   keys/lfoss_ed25519.pub  the previous key (SHA256:shchjp2..., no passphrase). TRANSITION
+    #                           ONLY: stage 2 deletes this entry and the file once Lester has
+    #                           logged in with id_lfoss from cockpit and desktop.
+    lfoss_key_files:
+      - keys/lfoss.pub
+      - keys/lfoss_ed25519.pub
+    ssh_public_key: "{% for f in lfoss_key_files %}{{ lookup('file', playbook_dir ~ '/../../' ~ f) | trim }}{{ '' if loop.last else '\n' }}{% endfor %}"
+    # Suffix of the one-time authorized_keys backup written before the exclusive change.
+    lfoss_keys_backup_suffix: pre-2026-12-07
 
   tasks:
 
@@ -43,7 +52,7 @@
     - name: Back up lfoss authorized_keys before making it exclusive
       ansible.builtin.copy:
         src: "{{ lfoss_authkeys.stat.path }}"
-        dest: "{{ lfoss_authkeys.stat.path }}.pre-single-key"
+        dest: "{{ lfoss_authkeys.stat.path }}.{{ lfoss_keys_backup_suffix }}"
         remote_src: true
         force: false
         owner: lfoss
@@ -52,10 +61,9 @@
       when: lfoss_authkeys.stat.exists
       tags: [keys]
 
-    # exclusive: every other line in ~lfoss/.ssh/authorized_keys is removed (on 2026-12-06 that
-    # was cockpit's lfoss RSA key and two ed25519 keys, 7mNV... and FA2i..., per Lester).
-    # The old file is not backed up by the module; rollback = re-run with those keys added.
-    - name: Install authorized SSH key for lfoss (only this key)
+    # exclusive: every line not in lfoss_key_files is removed (2026-12-06: cockpit's RSA key and
+    # ed25519 keys 7mNV.../FA2i..., per Lester). Backup above; rollback = copy it back.
+    - name: Install authorized SSH keys for lfoss (only these)
       ansible.posix.authorized_key:
         user: lfoss
         key: "{{ ssh_public_key }}"
@@ -77,8 +85,7 @@
           lfoss ALL=(ALL) NOPASSWD:ALL
         validate: "visudo -cf %s"
         backup: true  # /etc/sudoers.d/lfoss.<timestamp>~ -- sudo skips names with '.' or '~'
-      # `--tags sudoers` converges just this file. The key task above currently cannot run:
-      # keys/lfoss_ed25519.pub is not in the repo or on cockpit (found 2026-12-06).
+      # `--tags sudoers` converges just this file.
       tags: [sudoers]
 
     # runuser rather than `become_user: lfoss`: the ansible user's sudoers runas
