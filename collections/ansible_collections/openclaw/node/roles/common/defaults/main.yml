@@ -38,6 +38,19 @@ claude_key_from: "10.10.5.0/24"
 # These are safe on all hosts; they do not affect ansible playbook execution via sudoers.
 claude_ssh_key_options: "{{ ('from=\"' ~ claude_key_from ~ '\"') if claude_key_from else '' }},no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc"
 
+# SSH login for the openclaw user (Lester, 2026-12-07: "openclaw should have 1 private key on
+# the openclaw vm that can be used everywhere" and "the same permissions as claude across all
+# hosts"). One key pair: private key ~openclaw/.ssh/id_ed25519 on the gateway VM
+# (openclaw.home.lan), public half keys/openclaw.pub (SHA256:O9d6n9ld...). It is the ONLY key
+# openclaw accepts (exclusive), only from the gateway's address, with the same no-forwarding
+# options as claude. The login confers nothing beyond the read plane: no sudo
+# (openclaw_sudo_commands stays empty) and the same read groups as claude (below).
+# Follows openclaw_manage_claude_user, so it lands exactly where claude does (not pve-router).
+openclaw_ssh_login: "{{ openclaw_manage_claude_user }}"
+openclaw_pubkey_path: "{{ playbook_dir }}/../keys/openclaw.pub"
+openclaw_key_from: "{{ hostvars[groups['openclaw_gateway'][0]]['ansible_host'] }}"
+openclaw_ssh_key_options: 'from="{{ openclaw_key_from }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc'
+
 # Root capabilities granted to the openclaw runtime user, as sudoers command
 # specs. Empty is the read-plane default: the agent observes, Ansible changes
 # things (docs/execution-model.md), so it needs no root at all. Any entry added

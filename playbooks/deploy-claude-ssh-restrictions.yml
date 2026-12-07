@@ -32,12 +32,11 @@
 
   vars:
     sshd_dropin_path: /etc/ssh/sshd_config.d/10-claude-restrictions.conf
-    # openclaw has no authorized_key / SSH login path on any host today (see the common role --
-    # it only provisions one for claude), so there's nothing to restrict yet. Add it here once
-    # openclaw actually gains SSH access somewhere; until then a Match block for it would be
-    # untested and unverifiable.
+    # openclaw gained SSH login 2026-12-07 (one key from the gateway VM, same limits as claude;
+    # see openclaw_ssh_login in the common role), so it gets the same Match block.
     claude_ssh_restricted_users:
       - claude
+      - openclaw
 
   tasks:
     - name: Render claude/openclaw sshd restrictions drop-in
