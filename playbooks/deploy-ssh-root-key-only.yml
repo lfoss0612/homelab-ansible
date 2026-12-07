@@ -32,11 +32,27 @@
 
   vars:
     root_key_only_dropin: /etc/ssh/sshd_config.d/05-root-key-only.conf
+    # keys/lfoss_ed25519.pub (cockpit's lfoss ed25519), the one lfoss key on the fleet.
+    lfoss_fleet_key_fp: "SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk"
 
   tasks:
     - name: Confirm pve-router before changing sshd
       ansible.builtin.include_tasks: tasks/confirm-pve-router.yml
       tags: always
+
+    # Lockout guard (Lester, 2026-12-06): root loses password SSH here, so lfoss must be able to
+    # get in (fleet key valid under StrictModes, password fallback allowed) and sudo to root.
+    # Any failure stops this host before the drop-in is written. Runs under --check too.
+    - name: Pre-flight - lfoss can still log in and become root
+      ansible.builtin.script: ../scripts/ssh-lockout-preflight.sh {{ lfoss_fleet_key_fp }} pre
+      register: lockout_pre
+      changed_when: false
+      check_mode: false  # read-only
+      failed_when: lockout_pre.rc != 0
+
+    - name: Pre-flight result
+      ansible.builtin.debug:
+        msg: "{{ lockout_pre.stdout_lines | select('match', '^(OK|FAIL)') | list }}"
 
     - name: Render the root key-only drop-in
       ansible.builtin.copy:
@@ -52,6 +68,23 @@
       notify:
         - validate full sshd config
         - restart ssh
+
+    - name: Restart ssh now if the drop-in changed
+      ansible.builtin.meta: flush_handlers
+
+    # After the restart: a fresh Ansible SSH connection proves sshd accepts key logins, and the
+    # same guard re-checks lfoss plus root's new effective setting. Skipped in --check (nothing
+    # was restarted). Rollback if this fails: rm the drop-in, sshd -t, systemctl restart ssh.
+    - name: Post-check - fresh SSH connection after the restart
+      ansible.builtin.meta: reset_connection
+      when: not ansible_check_mode
+
+    - name: Post-check - lfoss access unchanged, root key-only
+      ansible.builtin.script: ../scripts/ssh-lockout-preflight.sh {{ lfoss_fleet_key_fp }} post
+      register: lockout_post
+      changed_when: false
+      failed_when: lockout_post.rc != 0
+      when: not ansible_check_mode
 
   handlers:
     # Whole config as sshd loads it, before the restart; a failure stops the restart below.
