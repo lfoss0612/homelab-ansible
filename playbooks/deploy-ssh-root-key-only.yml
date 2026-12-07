@@ -1,0 +1,101 @@
+---
+# Root may log in over SSH with a key only, never with a password, on every SSH host.
+#
+# Lester, 2026-12-06: "password should stay on for lfoss, but should be off for root everywhere".
+# One sshd_config.d drop-in, `PermitRootLogin prohibit-password`. It sorts first (05-) and sshd
+# keeps the first value it reads, so it overrides the `PermitRootLogin yes` that the Proxmox
+# hosts and pbs carry further down in /etc/ssh/sshd_config. Nothing else changes: password
+# login for lfoss and other accounts stays as it is, claude's own rules live in
+# 10-claude-restrictions.conf (deploy-claude-ssh-restrictions.yml).
+#
+# State on 2026-12-06 (probe sshd-root-login): root password SSH was allowed on pbs, pve, pve-ai,
+# pve-router and omv; every other host was already key-only by distro default, so the drop-in
+# only pins that. The Proxmox nodes keep their 3 root keys (cluster SSH), so key login for root
+# still works there; pbs and omv have no root keys, so root has no SSH login at all afterwards
+# (lfoss + sudo, and the console, remain).
+#
+# omv.home.lan is EXCLUDED: OpenMediaVault regenerates /etc/ssh/sshd_config, and there
+# `PermitRootLogin yes` comes BEFORE the Include line, so a drop-in would lose. Turn it off in
+# the OMV web UI (Services > SSH > "Permit root login") instead.
+#
+# Usage:
+#   ansible-playbook playbooks/deploy-ssh-root-key-only.yml --check --diff
+#   ansible-playbook playbooks/deploy-ssh-root-key-only.yml --limit zabbix.home.lan:vscode.home.lan
+#   ansible-playbook playbooks/deploy-ssh-root-key-only.yml -e confirm_pve_router=true
+#
+# Rollback (per host): rm /etc/ssh/sshd_config.d/05-root-key-only.conf && sshd -t && systemctl restart ssh
+
+- name: Root SSH login by key only
+  hosts: all:!api_managed:!omv.home.lan
+  become: true
+  gather_facts: false
+
+  vars:
+    root_key_only_dropin: /etc/ssh/sshd_config.d/05-root-key-only.conf
+    # keys/lfoss_ed25519.pub (cockpit's lfoss ed25519), the one lfoss key on the fleet.
+    lfoss_fleet_key_fp: "SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk"
+
+  tasks:
+    - name: Confirm pve-router before changing sshd
+      ansible.builtin.include_tasks: tasks/confirm-pve-router.yml
+      tags: always
+
+    # Lockout guard (Lester, 2026-12-06): root loses password SSH here, so lfoss must be able to
+    # get in (fleet key valid under StrictModes, password fallback allowed) and sudo to root.
+    # Any failure stops this host before the drop-in is written. Runs under --check too.
+    - name: Pre-flight - lfoss can still log in and become root
+      ansible.builtin.script: ../scripts/ssh-lockout-preflight.sh {{ lfoss_fleet_key_fp }} pre
+      register: lockout_pre
+      changed_when: false
+      check_mode: false  # read-only
+      failed_when: lockout_pre.rc != 0
+
+    - name: Pre-flight result
+      ansible.builtin.debug:
+        msg: "{{ lockout_pre.stdout_lines | select('match', '^(OK|FAIL)') | list }}"
+
+    - name: Render the root key-only drop-in
+      ansible.builtin.copy:
+        dest: "{{ root_key_only_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+        content: |
+          # Managed by Ansible -- playbooks/deploy-ssh-root-key-only.yml. Do not edit on the host.
+          # Root logs in with a key only. Sorts first so it beats any later PermitRootLogin.
+          PermitRootLogin prohibit-password
+      notify:
+        - validate full sshd config
+        - restart ssh
+
+    - name: Restart ssh now if the drop-in changed
+      ansible.builtin.meta: flush_handlers
+
+    # After the restart: a fresh Ansible SSH connection proves sshd accepts key logins, and the
+    # same guard re-checks lfoss plus root's new effective setting. Skipped in --check (nothing
+    # was restarted). Rollback if this fails: rm the drop-in, sshd -t, systemctl restart ssh.
+    - name: Post-check - fresh SSH connection after the restart
+      ansible.builtin.meta: reset_connection
+      when: not ansible_check_mode
+
+    - name: Post-check - lfoss access unchanged, root key-only
+      ansible.builtin.script: ../scripts/ssh-lockout-preflight.sh {{ lfoss_fleet_key_fp }} post
+      register: lockout_post
+      changed_when: false
+      failed_when: lockout_post.rc != 0
+      when: not ansible_check_mode
+
+  handlers:
+    # Whole config as sshd loads it, before the restart; a failure stops the restart below.
+    - name: validate full sshd config
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+      check_mode: false  # read-only
+
+    # restart, not reload: cockpit's socket-activated ssh fails on reload (see
+    # deploy-claude-ssh-restrictions.yml). Existing sessions survive a restart.
+    - name: restart ssh
+      ansible.builtin.systemd:
+        name: ssh
+        state: restarted
