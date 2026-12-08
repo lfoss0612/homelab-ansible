@@ -1,0 +1,173 @@
+---
+# Single-run: pending - delete the key files parked in retired-2026-12-07/ of the ansible and openclaw accounts on cockpit
+#
+# Why (Lester, 2026-12-08: "yes, the retired folders can be removed"): PR #33 (one key per account)
+# moved these into retired-2026-12-07/ folders instead of deleting them. None of their
+# fingerprints is in any live authorized_keys (fleet probes 2026-12-08). Same pattern as the
+# applied once-delete-retired-ssh-keys-2026-12-06.yml (PR #48, deleted in #49, see git history).
+#
+# Exactly these files on cockpit, nothing else (pubkey-locations probe, 2026-12-08):
+#   /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/
+#       ansible_ed25519{,.pub}    SHA256:R4S4Mw5eywuw...
+#       lfoss_ed25519{,.pub}      SHA256:shchjp2dj+5X...  (another copy of the old lfoss key)
+#       openclaw_ed25519{,.pub}   SHA256:ZrADaJX8BiQs...
+#       id_ansible.pub            SHA256:lWqnh8x0g41q...  (public half only)
+#   /home/openclaw/.ssh/retired-2026-12-07/
+#       id_ed25519{,.pub}         SHA256:xTg8flKE9eHv...
+#
+# Not touched: the live keys of ansible (Sriyli...) and openclaw, any authorized_keys.
+#
+# Preflight (fails before any change): each folder holds exactly the listed entries, every
+# file's fingerprint is the expected one, none of them is in a live authorized_keys on cockpit.
+# Then (apply only, with -e confirm_delete_retired=yes): shred -u each file, rmdir the folders
+# (child before parent). Prints paths and fingerprints only. No rollback: other copies only in
+# the PBS VM backups of cockpit (keep-all).
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/users/once-delete-retired-ssh-keys-2026-12-07.yml
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/users/once-delete-retired-ssh-keys-2026-12-07.yml -e confirm_delete_retired=yes
+# Once applied and verified, delete this file (CLAUDE.md naming rule) and record it in the vault.
+
+- name: Delete retired SSH key files (retired-2026-12-07, cockpit)
+  hosts: cockpit.home.lan
+  become: true
+  gather_facts: false
+
+  vars:
+    confirm_delete_retired: "no"
+    # In rmdir order: a child folder before its parent. entries = exact folder contents.
+    my_dirs:
+      - dir: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys
+        entries: [ansible_ed25519, ansible_ed25519.pub, id_ansible.pub, lfoss_ed25519, lfoss_ed25519.pub, openclaw_ed25519, openclaw_ed25519.pub]
+      - dir: /home/ansible/.ssh/retired-2026-12-07
+        entries: [openclaw-keys]
+      - dir: /home/openclaw/.ssh/retired-2026-12-07
+        entries: [id_ed25519, id_ed25519.pub]
+    my_files:
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/ansible_ed25519, fp: "SHA256:R4S4Mw5eywuwKhJryRatH6mSjovO/a28v3ghNObcQJ8"}
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/ansible_ed25519.pub, fp: "SHA256:R4S4Mw5eywuwKhJryRatH6mSjovO/a28v3ghNObcQJ8"}
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/id_ansible.pub, fp: "SHA256:lWqnh8x0g41qwwtczLpYDRSVZSEAu97kHgTnB8muirs"}
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/lfoss_ed25519, fp: "SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk"}
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/lfoss_ed25519.pub, fp: "SHA256:shchjp2dj+5Xh3egMDExFKoECuqGuYB5zyi8SB++TDk"}
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/openclaw_ed25519, fp: "SHA256:ZrADaJX8BiQsPLPJJN5JZKUS670JlIohjAN79reTU0c"}
+      - {path: /home/ansible/.ssh/retired-2026-12-07/openclaw-keys/openclaw_ed25519.pub, fp: "SHA256:ZrADaJX8BiQsPLPJJN5JZKUS670JlIohjAN79reTU0c"}
+      - {path: /home/openclaw/.ssh/retired-2026-12-07/id_ed25519, fp: "SHA256:xTg8flKE9eHvED2mvkwYFrXSlds1OmEuFqrSaapLP9s"}
+      - {path: /home/openclaw/.ssh/retired-2026-12-07/id_ed25519.pub, fp: "SHA256:xTg8flKE9eHvED2mvkwYFrXSlds1OmEuFqrSaapLP9s"}
+    my_fps: "{{ my_files | map(attribute='fp') | unique | list }}"
+
+  tasks:
+    # ---- Preflight: nothing here changes a file ----
+
+    - name: List what is in each retired folder
+      ansible.builtin.find:
+        paths: "{{ item.dir }}"
+        file_type: any
+        hidden: true
+      loop: "{{ my_dirs }}"
+      loop_control:
+        label: "{{ item.dir }}"
+      register: found
+
+    - name: Each folder holds exactly the expected entries
+      vars:
+        _have: "{{ item.files | map(attribute='path') | map('basename') | sort }}"
+        _want: "{{ item.item.entries | sort }}"
+      ansible.builtin.assert:
+        that:
+          - _have == _want
+        fail_msg: "{{ item.item.dir }}: found {{ _have }}, expected {{ _want }}. Not deleting anything."
+        quiet: true
+      loop: "{{ found.results }}"
+      loop_control:
+        label: "{{ item.item.dir }}"
+
+    - name: Read each file's fingerprint
+      ansible.builtin.command:
+        argv: [ssh-keygen, -l, -f, "{{ item.path }}"]
+      loop: "{{ my_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: fps
+      changed_when: false
+      check_mode: false
+
+    - name: Every fingerprint is the expected one
+      ansible.builtin.assert:
+        that:
+          - item.stdout.split()[1] == item.item.fp
+        fail_msg: "{{ item.item.path }} is {{ item.stdout.split()[1] }}, expected {{ item.item.fp }}"
+        quiet: true
+      loop: "{{ fps.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Fingerprints of every live authorized_keys on the host
+      ansible.builtin.shell: |
+        for f in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2 /etc/pve/priv/authorized_keys; do
+          [ -s "$f" ] && ssh-keygen -lf "$f" 2>/dev/null | awk -v f="$f" '{print $2, f}'
+        done
+        true
+      register: live_auth
+      changed_when: false
+      check_mode: false
+
+    - name: None of the retired keys is still authorized anywhere on the host
+      vars:
+        _hits: "{{ live_auth.stdout_lines | select('search', my_fps | map('regex_escape') | join('|')) | list }}"
+      ansible.builtin.assert:
+        that:
+          - _hits | length == 0
+        fail_msg: "Still authorized: {{ _hits }}. Not deleting anything."
+        quiet: true
+
+    - name: Report what will be deleted
+      ansible.builtin.debug:
+        msg: "{{ my_files | map(attribute='path') | list }}"
+
+    # ---- Change ----
+
+    - name: Refuse a real run without the confirmation switch
+      ansible.builtin.assert:
+        that:
+          - confirm_delete_retired == 'yes'
+        fail_msg: "Preflight passed. Re-run with -e confirm_delete_retired=yes to delete."
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Shred and delete each retired key file
+      ansible.builtin.command:
+        argv: [shred, -u, "{{ item.path }}"]
+        removes: "{{ item.path }}"
+      loop: "{{ my_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Remove the now-empty retired folders (child before parent)
+      ansible.builtin.command:
+        argv: [rmdir, "{{ item.dir }}"]
+        removes: "{{ item.dir }}"
+      loop: "{{ my_dirs }}"
+      loop_control:
+        label: "{{ item.dir }}"
+
+    # ---- Verify ----
+
+    - name: Retired folders are gone
+      ansible.builtin.stat:
+        path: "{{ item.dir }}"
+      loop: "{{ my_dirs }}"
+      loop_control:
+        label: "{{ item.dir }}"
+      register: after
+      when: not ansible_check_mode
+
+    - name: Assert retired folders are gone
+      ansible.builtin.assert:
+        that:
+          - not item.stat.exists
+        fail_msg: "{{ item.item.dir }} still exists"
+        quiet: true
+      loop: "{{ after.results }}"
+      loop_control:
+        label: "{{ item.item.dir }}"
+      when: not ansible_check_mode
