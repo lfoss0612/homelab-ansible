@@ -8,8 +8,9 @@
 # reachable from it. Changes to desktop then go through Ansible like every other host.
 #
 # What it does (seed only: existing files in ~claude are never overwritten, so re-runs are safe):
-#   - ~claude/.ssh: a COPY of id_claude (+ .pub), ssh config and known_hosts from lfoss. lfoss keeps
-#     its copy until the switch is verified; a later change retires it.
+#   - ~claude/.ssh: ssh config and known_hosts from lfoss. id_claude was copied the same way on
+#     2026-12-07; lfoss's copy was then removed (once-desktop-lfoss-retire-id-claude.yml), so it
+#     is no longer seeded and ~claude/.ssh/id_claude must already be in place.
 #   - ~claude/.local/bin/claude: a copy of lfoss's Claude Code binary (it then self-updates).
 #   - ~claude/.claude: CLAUDE.md, settings.json (paths rewritten to /home/claude), hooks, skills,
 #     the status line script, and the memory folder under the new project path.
@@ -109,7 +110,11 @@
       failed_when: not agent_seed_stat.stat.exists
       when: ansible_check_mode and agent_dirs is changed
 
-    - name: Seed SSH files (copy; lfoss keeps its own until the switch is verified)
+    # id_claude is no longer seeded from lfoss: lfoss's copy was removed by
+    # once-desktop-lfoss-retire-id-claude.yml, and ~claude/.ssh/id_claude is the only copy on
+    # desktop (restore it from backup on a rebuild, or generate a new key and update
+    # keys/claude_ed25519.pub). Seeding it here would make re-runs fail on the missing source.
+    - name: Seed SSH files (copy)
       ansible.builtin.copy:
         src: "{{ source_home }}/.ssh/{{ item.name }}"
         dest: "{{ agent_home }}/.ssh/{{ item.name }}"
@@ -119,8 +124,6 @@
         group: "{{ agent_user }}"
         mode: "{{ item.mode }}"
       loop:
-        - { name: id_claude, mode: "0600" }
-        - { name: id_claude.pub, mode: "0644" }
         - { name: config, mode: "0600" }
         - { name: known_hosts, mode: "0600" }
 
