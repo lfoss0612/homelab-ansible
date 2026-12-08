@@ -11,7 +11,10 @@
 #   - ~claude/.ssh: ssh config and known_hosts from lfoss. id_claude was copied the same way on
 #     2026-12-07; lfoss's copy was then removed (applied 2026-12-08, playbook deleted, see git history), so it
 #     is no longer seeded and ~claude/.ssh/id_claude must already be in place.
-#   - ~claude/.local/bin/claude: a copy of lfoss's Claude Code binary (it then self-updates).
+#   - ~claude/.local/bin/claude: a symlink to the newest ~claude/.local/share/claude/versions/<ver>,
+#     the layout Claude Code's own updater expects, so it keeps updating itself. Only when claude
+#     has no version yet is lfoss's current binary copied into that folder first. (Until
+#     2026-12-08 the launcher was a plain copy of lfoss's binary, which the updater cannot move on.)
 #   - ~claude/.claude: CLAUDE.md, settings.json (paths rewritten to /home/claude), hooks, skills,
 #     the status line script, and the memory folder under the new project path.
 #   - ~claude/projects: empty; the repos are cloned once claude has its own GitHub token.
@@ -88,11 +91,14 @@
         state: directory
         owner: "{{ agent_user }}"
         group: "{{ agent_user }}"
-        mode: "{{ item.mode }}"
+        mode: "{{ item.mode | default(omit) }}"
       loop:
         - { path: .ssh, mode: "0700" }
         - { path: .local, mode: "0755" }
         - { path: .local/bin, mode: "0755" }
+        - { path: .local/share }
+        - { path: .local/share/claude }
+        - { path: .local/share/claude/versions }
         - { path: .claude, mode: "0700" }
         - { path: ".claude/projects/{{ agent_project_key }}", mode: "0700" }
         - { path: projects, mode: "0755" }
@@ -127,15 +133,68 @@
         - { name: config, mode: "0600" }
         - { name: known_hosts, mode: "0600" }
 
-    - name: Seed the Claude Code binary
+    # Claude Code's native install is ~/.local/share/claude/versions/<ver> plus the launcher
+    # ~/.local/bin/claude as a symlink to one of them; the updater adds a version and moves the
+    # link. Only names that look like versions count (the updater may leave temp files there).
+    - name: Find the Claude Code versions claude already has
+      ansible.builtin.find:
+        paths: "{{ agent_home }}/.local/share/claude/versions"
+        patterns: '^[0-9]+\.[0-9]+\.[0-9]+$'
+        use_regex: true
+        file_type: file
+      register: agent_claude_versions
+      check_mode: false
+
+    # Fresh account only: take lfoss's current version. Its launcher is a symlink named after the
+    # version; if it is ever a plain file, ask the binary itself (as lfoss, read-only).
+    - name: Read lfoss's Claude Code launcher
+      ansible.builtin.stat:
+        path: "{{ source_home }}/.local/bin/claude"
+        follow: false
+      register: source_launcher
+      when: agent_claude_versions.files | length == 0
+
+    - name: Ask lfoss's Claude Code binary for its version
+      ansible.builtin.command: runuser -u lfoss -- {{ source_home }}/.local/bin/claude --version
+      register: source_claude_version
+      changed_when: false
+      check_mode: false
+      when:
+        - agent_claude_versions.files | length == 0
+        - not (source_launcher.stat.islnk | default(false))
+
+    - name: Seed lfoss's Claude Code version into claude's versions folder
+      vars:
+        _ver: >-
+          {{ (source_launcher.stat.lnk_source | basename) if (source_launcher.stat.islnk | default(false))
+             else (source_claude_version.stdout.split() | first) }}
       ansible.builtin.copy:
         src: "{{ source_home }}/.local/bin/claude"
-        dest: "{{ agent_home }}/.local/bin/claude"
+        dest: "{{ agent_home }}/.local/share/claude/versions/{{ _ver }}"
         remote_src: true
         force: false
         owner: "{{ agent_user }}"
         group: "{{ agent_user }}"
         mode: "0755"
+      register: agent_claude_seeded
+      when:
+        - agent_claude_versions.files | length == 0
+        - not (agent_dirs_pending | bool)
+
+    # force: replaces the plain-file launcher older runs of this play left behind. When the
+    # updater has already moved the link to the newest version, this reports ok.
+    - name: Point ~/.local/bin/claude at the newest version
+      vars:
+        _have: "{{ agent_claude_versions.files | map(attribute='path') | map('basename') | list }}"
+        _seeded: "{{ [agent_claude_seeded.dest | basename] if (agent_claude_seeded.dest is defined) else [] }}"
+        _newest: "{{ (_have + _seeded) | community.general.version_sort | last }}"
+      ansible.builtin.file:
+        src: "{{ agent_home }}/.local/share/claude/versions/{{ _newest }}"
+        dest: "{{ agent_home }}/.local/bin/claude"
+        state: link
+        force: true
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
       when: not (agent_dirs_pending | bool)
 
     - name: Seed Claude Code config files and folders

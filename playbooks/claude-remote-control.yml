@@ -38,6 +38,12 @@
     claude_remote_control_workdir: /home/claude/projects
     claude_remote_control_bin: /home/claude/.local/bin/claude
     claude_remote_control_credentials: /home/claude/.claude/.credentials.json
+    # systemd's default PATH has no ~/.local/bin, so a plain `gh` in the session found the bare,
+    # unauthenticated /usr/bin/gh instead of the GitHub App wrapper ~/.local/bin/gh (seeded by
+    # playbooks/users/claude-desktop-agent.yml). Put the user's ~/.local/bin first, as a login
+    # shell would.
+    claude_remote_control_path: >-
+      {{ claude_remote_control_bin | dirname }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
 
   handlers:
     - name: restart_claude_remote_control
@@ -51,6 +57,7 @@
     - name: Check the claude binary is installed for {{ claude_remote_control_user }}
       ansible.builtin.stat:
         path: "{{ claude_remote_control_bin }}"
+        follow: true  # the launcher is a symlink into ~/.local/share/claude/versions
       register: claude_remote_control_binary
       check_mode: false
 
@@ -107,6 +114,7 @@
           Type=simple
           User={{ claude_remote_control_user }}
           WorkingDirectory={{ claude_remote_control_workdir }}
+          Environment=PATH={{ claude_remote_control_path }}
           ExecStart={{ claude_remote_control_bin }} remote-control
           Restart=always
           RestartSec=10
