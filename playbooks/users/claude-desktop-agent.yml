@@ -15,16 +15,17 @@
 #   - ~claude/.claude: CLAUDE.md, settings.json (paths rewritten to /home/claude), hooks, skills,
 #     the status line script, and the memory folder under the new project path.
 #   - ~claude/projects: empty; the repos are cloned once claude has its own GitHub token.
-#   - ~claude/.claude.json: the user-scope MCP servers named in agent_mcp_servers (litellm-infra:
-#     the Proxmox/OPNsense tools via the LiteLLM gateway), with lfoss's key (Lester, 2026-12-07:
-#     "can you copy the mcp tokens from lfoss to claude"). Added only if claude lacks that server;
-#     the rest of claude's .claude.json is kept. no_log: the key never appears in output.
+#   - ~claude/.claude.json: NOT seeded any more. The litellm-infra MCP server (with its LiteLLM key)
+#     was copied from lfoss on 2026-12-07; on 2026-12-08 Lester decided lfoss needs no LiteLLM key
+#     ("Claude is what needs it"), and the once-desktop-lfoss-drop-litellm-key.yml once-playbook
+#     removed lfoss's copy. ~claude/.claude.json is the only copy on desktop. On a rebuild, add it
+#     by hand as claude (`claude mcp add --scope user --transport http litellm-infra ...`).
 #   - GitHub as the lfoss-homelab-claude GitHub App (Lester, 2026-12-07), not as Lester:
 #     /usr/local/bin/claude-gh-token (scripts/claude-gh-token) turns the App's private key into a
 #     one-hour token; git uses it as credential helper, ~claude/.local/bin/gh wraps gh with it.
 #     The key (~claude/.config/github-app/app.pem) is placed by hand and never in git. Once it is
 #     there, the play checks a token can be had and clones agent_repos into ~claude/projects.
-# Not copied, on purpose: Claude login credentials, the rest of lfoss's ~/.claude.json,
+# Not copied, on purpose: Claude login credentials, lfoss's ~/.claude.json (MCP keys included),
 # settings.local.json (stale one-off permissions), history and session files, id_lfoss, id_ed25519.
 #
 # After this play, by hand on desktop, as lfoss (once):
@@ -52,9 +53,6 @@
       - homelab-ansible
       - homelab-vault
       - homelab-gitops
-    # User-scope MCP servers to copy (with their headers, i.e. the key) from lfoss's ~/.claude.json.
-    agent_mcp_servers:
-      - litellm-infra
     agent_seed_sources:
       - .local/bin/claude
       - .claude/CLAUDE.md
@@ -62,7 +60,6 @@
       - .claude/hooks
       - .claude/skills
       - .claude/settings.json
-      - .claude.json
       - ".claude/projects/{{ source_project_key }}/memory"
     # True in a dry run whose folders do not exist yet: copies into them would fail falsely.
     agent_dirs_pending: "{{ ansible_check_mode and (agent_dirs is changed) }}"
@@ -177,40 +174,6 @@
         group: "{{ agent_user }}"
         mode: "0600"
       when: not (agent_dirs_pending | bool)
-
-    # Claude Code rewrites ~/.claude.json while it runs: stop any claude-account session first,
-    # or it may write its in-memory copy back over this one.
-    - name: Read lfoss's ~/.claude.json (holds the MCP keys)
-      ansible.builtin.slurp:
-        src: "{{ source_home }}/.claude.json"
-      register: source_claude_json
-      no_log: true
-
-    - name: Check for claude's own ~/.claude.json
-      ansible.builtin.stat:
-        path: "{{ agent_home }}/.claude.json"
-      register: agent_claude_json_stat
-
-    - name: Read claude's ~/.claude.json
-      ansible.builtin.slurp:
-        src: "{{ agent_home }}/.claude.json"
-      register: agent_claude_json
-      no_log: true
-      when: agent_claude_json_stat.stat.exists
-
-    - name: Add the MCP servers claude does not have yet (claude's own entries win)
-      vars:
-        _src: "{{ source_claude_json.content | b64decode | from_json }}"
-        _dst: "{{ (agent_claude_json.content | b64decode | from_json) if agent_claude_json_stat.stat.exists else {} }}"
-        _wanted: "{{ _src.mcpServers | default({}) | dict2items | selectattr('key', 'in', agent_mcp_servers) | items2dict }}"
-      ansible.builtin.copy:
-        content: "{{ _dst | combine({'mcpServers': _wanted | combine(_dst.mcpServers | default({}))}) | to_nice_json }}"
-        dest: "{{ agent_home }}/.claude.json"
-        owner: "{{ agent_user }}"
-        group: "{{ agent_user }}"
-        mode: "0600"
-        backup: true
-      no_log: true
 
     - name: Install the GitHub App token helper (root-owned)
       ansible.builtin.copy:
