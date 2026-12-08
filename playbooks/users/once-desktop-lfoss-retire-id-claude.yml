@@ -1,0 +1,138 @@
+---
+# Single-run: pending - remove the claude SSH key (id_claude) from lfoss's ~/.ssh on desktop
+#
+# Why (Lester, 2026-12-07, option A): Claude Code on desktop now runs as the unprivileged claude
+# account. playbooks/users/claude-desktop-agent.yml COPIED id_claude into ~claude/.ssh and left
+# lfoss's copy in place "until the switch is verified". The switch is verified (the
+# claude-remote-control service runs as claude, sudo fails for it, /home/lfoss is unreadable to
+# it), so lfoss no longer needs to hold the key that logs in as claude fleet-wide. After this,
+# the one copy of that private key on desktop is ~claude/.ssh/id_claude.
+#
+# What it does, on [claude_remote_control] (desktop):
+#   1. Preflight (read-only, fails the play before any change):
+#      - ~claude/.ssh/id_claude exists, is owned by claude, mode 0600;
+#      - its public key, lfoss's id_claude.pub and keys/claude_ed25519.pub in this repo all have
+#        the same fingerprint, so the copy being removed is not the only one;
+#      - claude-remote-control.service runs as User=claude.
+#   2. Deletes ~lfoss/.ssh/id_claude and ~lfoss/.ssh/id_claude.pub. No backup on purpose: a backup
+#      under ~lfoss would keep the key where this play is removing it. ~claude's copy is the backup.
+#   3. Removes the `Match user claude` block (and the comment directly above it) from
+#      ~lfoss/.ssh/config, which only pointed at the deleted key. A backup of the config is written
+#      next to it.
+#
+# Effect: anything still running as lfoss (e.g. a Claude Code session started from the desktop app
+# as lfoss) can no longer `ssh claude@<host>`. That is the intent. Lester's own logins (id_lfoss)
+# are untouched.
+#
+# Rollback, on desktop as root:
+#   install -o lfoss -g lfoss -m 0600 /home/claude/.ssh/id_claude /home/lfoss/.ssh/id_claude
+#   install -o lfoss -g lfoss -m 0644 /home/claude/.ssh/id_claude.pub /home/lfoss/.ssh/id_claude.pub
+#   and restore ~lfoss/.ssh/config from the config.<timestamp>~ backup.
+#
+# Usage: scripts/ansible-on-cockpit.sh playbook [--apply] playbooks/users/once-desktop-lfoss-retire-id-claude.yml
+# Once applied and verified, delete this file (CLAUDE.md naming rule) and record it in the vault.
+
+- name: Remove id_claude from lfoss's ~/.ssh on desktop
+  hosts: claude_remote_control
+  become: true
+  gather_facts: false
+
+  vars:
+    agent_user: claude
+    agent_home: /home/claude
+    source_home: /home/lfoss
+    claude_pub_in_repo: "{{ playbook_dir }}/../../keys/claude_ed25519.pub"
+
+  tasks:
+    # ---- Preflight: nothing below changes a file ----
+
+    - name: Stat claude's own copy of the key
+      ansible.builtin.stat:
+        path: "{{ agent_home }}/.ssh/id_claude"
+      register: agent_key
+
+    - name: claude's copy must exist, belong to claude and be 0600
+      ansible.builtin.assert:
+        that:
+          - agent_key.stat.exists
+          - agent_key.stat.pw_name == agent_user
+          - agent_key.stat.mode == '0600'
+        fail_msg: >-
+          {{ agent_home }}/.ssh/id_claude is missing or has the wrong owner/mode. Not removing
+          lfoss's copy, it may be the only one.
+
+    - name: Fingerprint of claude's key (derived from the private key)
+      ansible.builtin.command: ssh-keygen -y -f {{ agent_home }}/.ssh/id_claude
+      register: agent_key_pub
+      changed_when: false
+      check_mode: false
+
+    - name: Stat lfoss's copy
+      ansible.builtin.stat:
+        path: "{{ source_home }}/.ssh/id_claude"
+      register: source_key
+
+    - name: Public key derived from lfoss's copy
+      ansible.builtin.command: ssh-keygen -y -f {{ source_home }}/.ssh/id_claude
+      register: source_key_pub
+      changed_when: false
+      check_mode: false
+      when: source_key.stat.exists
+
+    - name: Both copies and the repo's public key must be the same key
+      vars:
+        _repo: "{{ (lookup('ansible.builtin.file', claude_pub_in_repo).split()[0:2]) | join(' ') }}"
+        _agent: "{{ (agent_key_pub.stdout.split()[0:2]) | join(' ') }}"
+        _source: "{{ (source_key_pub.stdout.split()[0:2]) | join(' ') if source_key.stat.exists else _agent }}"
+      ansible.builtin.assert:
+        that:
+          - _agent == _repo
+          - _source == _agent
+        fail_msg: >-
+          Key mismatch between ~claude/.ssh/id_claude, ~lfoss/.ssh/id_claude and
+          keys/claude_ed25519.pub. Stopping; work out which key is live before removing anything.
+
+    - name: Read the remote control unit
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/claude-remote-control.service
+      register: rc_unit
+
+    - name: The remote control service must run as claude (the switch is done)
+      ansible.builtin.assert:
+        that:
+          - (rc_unit.content | b64decode) is search('(?m)^User=' ~ agent_user ~ '\\s*$')
+        fail_msg: >-
+          claude-remote-control.service does not run as {{ agent_user }}. Finish the switch
+          (playbooks/claude-remote-control.yml) before retiring lfoss's copy of the key.
+
+    # ---- Changes ----
+
+    - name: Delete lfoss's copy of id_claude
+      ansible.builtin.file:
+        path: "{{ source_home }}/.ssh/{{ item }}"
+        state: absent
+      loop:
+        - id_claude
+        - id_claude.pub
+
+    - name: Drop the Match user claude block from lfoss's ssh config
+      ansible.builtin.replace:
+        path: "{{ source_home }}/.ssh/config"
+        regexp: '(?m)(?:^#.*\n)*^Match user claude\n(?:^[ \t]+\S.*\n)*\n?'
+        replace: ''
+        backup: true
+
+    # ---- Verify ----
+
+    - name: Nothing named id_claude is left in lfoss's ~/.ssh (top level)
+      ansible.builtin.find:
+        paths: "{{ source_home }}/.ssh"
+        patterns: "id_claude*"
+      register: leftover
+      failed_when: (not ansible_check_mode) and (leftover.matched > 0)
+
+    - name: claude's copy is still in place
+      ansible.builtin.stat:
+        path: "{{ agent_home }}/.ssh/id_claude"
+      register: agent_key_after
+      failed_when: not agent_key_after.stat.exists
