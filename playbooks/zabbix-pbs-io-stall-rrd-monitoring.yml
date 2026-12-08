@@ -31,20 +31,26 @@
 #
 #   2. PBS RRD freshness. proxmox-backup-proxy appends every stats sample to
 #      /var/lib/proxmox-backup/rrdb/rrd.journal (mtime seen 0-4s old) and
-#      flushes the per-metric files such as rrdb/host/cpu every minute or two
-#      (seen 54s and 71s old). Both are backup:backup 0644 under 0755
+#      commits that journal into the per-metric files such as rrdb/host/cpu
+#      every 30 minutes (at :11 and :41), so host/cpu is up to 30 min old in
+#      normal operation. The earlier "every minute or two" reading came from
+#      two samples taken right after a commit. Both are backup:backup 0644 under 0755
 #      directories and the zabbix user can stat them (checked with
 #      scripts/probes/pbs-rrdb-freshness.sh), so plain vfs.file.time items work
 #      here, unlike on PVE.
 #        - journal stale > 10m  (Average): the proxy has stopped recording stats
-#        - host/cpu stale > 30m (Warning): the journal is written but host/cpu
-#          is not flushed. This is the closest file-level symptom of the
-#          2026-12-04 "time in past" corruption (PR #11). Loose threshold
-#          because the flush interval was only sampled twice.
+#        - host/cpu stale > 90m (Warning): the journal is written but host/cpu
+#          has missed three consecutive 30 min commits. This is the closest
+#          file-level symptom of the 2026-12-04 "time in past" corruption
+#          (PR #11). The first version used 30m, which equals the commit
+#          interval and fired as a false positive just before every commit;
+#          it was renamed from "...for 30m" (see renamed_from below).
 #        - journal item no data 30m (Warning): agent or item broken.
 #
 # Conventions as in the other *-zabbix-*.yml plays: get-then-create (the token is
-# refused delete, so a bad run is fixed forward), no_log on every API call, and
+# refused delete, so a bad run is fixed forward; a trigger carrying
+# renamed_from is found under its old name and updated in place instead of
+# duplicated), no_log on every API call, and
 # objects found by key / description, never by hardcoded id. In --check every
 # create is skipped (uri has no check mode); the lookups still run.
 #
@@ -78,7 +84,7 @@
         name: "PBS RRD: host/cpu last modified"
         description: >-
           mtime of /var/lib/proxmox-backup/rrdb/host/cpu, rewritten when the
-          proxy flushes the journal (every minute or two). Stops moving if the
+          proxy commits the journal (every 30 minutes, at :11 and :41). Stops moving if the
           file is corrupt (2026-12-04 "time in past", homelab-vault Incidents).
           Created by homelab-ansible playbooks/zabbix-pbs-io-stall-rrd-monitoring.yml.
 
@@ -107,12 +113,14 @@
           statistics, so the PBS dashboard graphs have flatlined. Check
           `systemctl status proxmox-backup-proxy` and `journalctl -u
           proxmox-backup-proxy`. Clears by itself once the journal moves again.
-      - description: "PBS RRD host/cpu not flushed on @HOST@ for 30m"
-        expression: "now()-last(/@HOST@/{{ pbs_cpu_rrd_key }})>1800"
+      - description: "PBS RRD host/cpu not flushed on @HOST@ for 90m"
+        renamed_from: "PBS RRD host/cpu not flushed on @HOST@ for 30m"
+        expression: "now()-last(/@HOST@/{{ pbs_cpu_rrd_key }})>5400"
         priority: 2        # Warning
         manual_close: 0
         comments: >-
-          The RRD journal is being written but rrdb/host/cpu is not updated.
+          The RRD journal is being written but rrdb/host/cpu has not been
+          updated for 90 minutes, i.e. three missed 30 minute journal commits.
           Run probe pbs-rrd-last-update (scripts/probes) to look for a
           last_update in the future, as on 2026-12-04; the fix then was to move
           the corrupt file aside and restart proxmox-backup-proxy.
@@ -215,12 +223,44 @@
             output: ["triggerid", "description", "value"]
             hostids: ["{{ pbs_hostid }}"]
             filter:
-              description: "{{ pbs_trigger_defs | map(attribute='description') | map('replace', '@HOST@', pbs_zabbix_host) | list }}"
+              description: >-
+                {{ (pbs_trigger_defs | map(attribute='description') | list
+                    + pbs_trigger_defs | selectattr('renamed_from', 'defined') | map(attribute='renamed_from') | list)
+                   | map('replace', '@HOST@', pbs_zabbix_host) | list }}
           id: 1
       register: pbs_trigger_lookup
       check_mode: false
       no_log: true
       failed_when: pbs_trigger_lookup.json.error is defined
+
+    # trigger.create alone never changes an existing trigger, so a trigger that
+    # was renamed and re-thresholded is updated in place, found by its old name.
+    # Once renamed the old name no longer exists and this step does nothing.
+    - name: Rename and re-threshold triggers still under their old name
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: trigger.update
+          params:
+            triggerid: "{{ (pbs_trigger_lookup.json.result | selectattr('description', 'eq', item.renamed_from | replace('@HOST@', pbs_zabbix_host)) | first).triggerid }}"
+            description: "{{ item.description | replace('@HOST@', pbs_zabbix_host) }}"
+            expression: "{{ item.expression | replace('@HOST@', pbs_zabbix_host) }}"
+            comments: "{{ item.comments }}"
+          id: 1
+      loop: "{{ pbs_trigger_defs | selectattr('renamed_from', 'defined') | list }}"
+      loop_control:
+        label: "{{ item.renamed_from | replace('@HOST@', pbs_zabbix_host) }} -> {{ item.description | replace('@HOST@', pbs_zabbix_host) }}"
+      when: >-
+        (item.renamed_from | replace('@HOST@', pbs_zabbix_host))
+        in (pbs_trigger_lookup.json.result | map(attribute='description') | list)
+      register: pbs_trigger_update
+      no_log: true
+      changed_when: pbs_trigger_update.json is defined and pbs_trigger_update.json.result is defined
+      failed_when: pbs_trigger_update.json is defined and pbs_trigger_update.json.error is defined
 
     # In --check the items were not created, so trigger.create would fail on a
     # missing item; uri is skipped in check mode anyway.
@@ -249,9 +289,14 @@
       loop: "{{ pbs_trigger_defs }}"
       loop_control:
         label: "{{ item.description | replace('@HOST@', pbs_zabbix_host) }}"
-      when: >-
-        (item.description | replace('@HOST@', pbs_zabbix_host))
-        not in (pbs_trigger_lookup.json.result | map(attribute='description') | list)
+      when:
+        - >-
+          (item.description | replace('@HOST@', pbs_zabbix_host))
+          not in (pbs_trigger_lookup.json.result | map(attribute='description') | list)
+        - >-
+          item.renamed_from is not defined
+          or (item.renamed_from | replace('@HOST@', pbs_zabbix_host))
+          not in (pbs_trigger_lookup.json.result | map(attribute='description') | list)
       register: pbs_trigger_create
       no_log: true
       changed_when: pbs_trigger_create.json is defined and pbs_trigger_create.json.result is defined
