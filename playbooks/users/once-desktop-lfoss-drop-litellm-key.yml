@@ -1,0 +1,276 @@
+---
+# Single-run: pending - remove the LiteLLM key (litellm-infra MCP server) from lfoss's home on desktop
+#
+# Why (Lester, 2026-12-08: "lfoss doesn't need a litellm key. Claude is what needs it."):
+# Claude Code on desktop runs as the claude account now. claude-desktop-agent.yml copied the
+# litellm-infra MCP server, with its LiteLLM key in the Authorization header, from lfoss's
+# ~/.claude.json into claude's. lfoss kept its copy. After this play the only copy on desktop is
+# in ~claude/.claude.json.
+#
+# What it does, on [claude_remote_control] (desktop). Every step that reads a key runs with
+# no_log, and the play only ever prints file paths and counts, never a key.
+#   1. Preflight (fails the play before any change):
+#      - ~claude/.claude.json has mcpServers.litellm-infra with an Authorization header
+#        (checked live 2026-12-08: claude's copy answers proxmox-get_version);
+#      - no Claude Code CLI process runs as lfoss. Claude Code rewrites ~/.claude.json from memory
+#        while it runs and would put the entry back. Quit lfoss's Claude Code sessions first.
+#   2. Locate (also the whole job of the dry run): every file under /home/lfoss that contains
+#      claude's key (same key, it was copied from lfoss), every mcpServers entry that points at
+#      LiteLLM, and every shell rc line that sets LITELLM_API_TOKEN / LITELLM_API_KEY.
+#   3. Change, in lfoss's files only:
+#      - drops the LiteLLM MCP entries (top level and under every projects.<path>) from
+#        ~/.claude.json, its Claude Code backups (~/.claude.json.backup*, ~/.claude/backups/*)
+#        and any .mcp.json / .claude/settings*.json found;
+#      - drops LITELLM_API_TOKEN / LITELLM_API_KEY lines from ~/.bashrc, ~/.profile,
+#        ~/.bash_profile, ~/.zshrc, ~/.config/environment.d/*.conf.
+#      Each changed file is backed up first to /root/lfoss-litellm-key-backup/ (root only, 0700).
+#      No backup goes under ~lfoss: that would keep the key where this play removes it.
+#   4. Verify: the key string is in no file under /home/lfoss; claude's entry is untouched.
+#      Hits in files the play does not know how to edit are listed and fail the play, so they
+#      can be looked at by hand.
+#
+# Effect: Claude Code started as lfoss (desktop app, terminal) no longer has the litellm-infra
+# tools. Claude Code running as claude keeps them. LiteLLM itself is not touched; the key stays
+# valid. Rotating it (a fresh key for claude, then revoking this one) is a separate step that
+# also kills any copy this play cannot see.
+#
+# Rollback, on desktop as root: copy the files back from /root/lfoss-litellm-key-backup/<ts>/
+# (paths under it mirror /home/lfoss), owner lfoss, mode 0600.
+#
+# Usage: scripts/ansible-on-cockpit.sh playbook [--apply] playbooks/users/once-desktop-lfoss-drop-litellm-key.yml
+# Once applied and verified, delete this file (CLAUDE.md naming rule) and record it in the vault.
+
+- name: Remove the LiteLLM key from lfoss's home on desktop
+  hosts: claude_remote_control
+  become: true
+  gather_facts: false
+
+  vars:
+    agent_home: /home/claude
+    source_user: lfoss
+    source_home: /home/lfoss
+    mcp_name: litellm-infra
+    backup_root: /root/lfoss-litellm-key-backup
+
+  tasks:
+    # ---- Preflight: nothing below changes a file ----
+
+    - name: Read claude's ~/.claude.json
+      ansible.builtin.slurp:
+        src: "{{ agent_home }}/.claude.json"
+      register: agent_claude_json
+      no_log: true
+
+    - name: claude must have its own litellm-infra entry with a key
+      vars:
+        _srv: "{{ (agent_claude_json.content | b64decode | from_json).mcpServers[mcp_name] | default({}) }}"
+      ansible.builtin.assert:
+        that:
+          - (_srv.headers | default({})).Authorization | default('') | length > 10
+        fail_msg: >-
+          ~claude/.claude.json has no {{ mcp_name }} entry with an Authorization header. Not
+          removing lfoss's copy, it may be the only one.
+        quiet: true
+      no_log: true
+
+    - name: Look for Claude Code CLI processes running as lfoss
+      ansible.builtin.command: pgrep -u {{ source_user }} -a -x claude
+      register: lfoss_claude_procs
+      changed_when: false
+      failed_when: lfoss_claude_procs.rc > 1
+      check_mode: false
+
+    - name: No Claude Code session may run as lfoss (it would write the entry back)
+      ansible.builtin.assert:
+        that:
+          - lfoss_claude_procs.rc == 1
+        fail_msg: >-
+          Claude Code is running as lfoss ({{ lfoss_claude_procs.stdout_lines | length }}
+          process(es)). Quit those sessions (as lfoss: pkill -u lfoss -x claude, or close them),
+          then run this play again.
+        quiet: true
+
+    # ---- Locate, and in apply mode change. The helper prints paths and counts only. ----
+
+    - name: Locate (dry run) or remove (apply) the LiteLLM key in lfoss's home
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - "-"
+          - "{{ 'check' if ansible_check_mode else 'apply' }}"
+          - "{{ source_home }}"
+          - "{{ agent_home }}/.claude.json"
+          - "{{ mcp_name }}"
+          - "{{ backup_root }}"
+          - "{{ source_user }}"
+        stdin: "{{ helper_py }}"
+      vars:
+        helper_py: |
+          import json, os, re, shutil, sys, time
+          mode, home, agent_json, name, backup_root, owner = sys.argv[1:7]
+          apply = mode == "apply"
+          key = json.load(open(agent_json))["mcpServers"][name]["headers"]["Authorization"]
+          key = key.split()[-1]  # drop "Bearer "
+          ts = time.strftime("%Y%m%dT%H%M%S")
+          out = {"mode": mode, "json_entries": [], "rc_lines": [], "backed_up": [],
+                 "hits_before": [], "hits_after": [], "unhandled_hits": []}
+
+          def is_litellm(n, s):
+              if n == name:
+                  return True
+              blob = json.dumps(s)
+              return key in blob or "10.2.6.1:4000" in blob or "litellm" in blob.lower()
+
+          def strip(o, path):
+              found = []
+              if isinstance(o, dict):
+                  ms = o.get("mcpServers")
+                  if isinstance(ms, dict):
+                      for n in [n for n, s in ms.items() if is_litellm(n, s)]:
+                          found.append(f"{path}.mcpServers.{n}")
+                          del ms[n]
+                  for k, v in o.items():
+                      found += strip(v, f"{path}.{k}")
+              elif isinstance(o, list):
+                  for i, v in enumerate(o):
+                      found += strip(v, f"{path}[{i}]")
+              return found
+
+          def backup(p):
+              dst = os.path.join(backup_root, ts, os.path.relpath(p, home))
+              os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+              os.chmod(backup_root, 0o700)
+              shutil.copy2(p, dst)
+              out["backed_up"].append(dst)
+
+          def write_like(p, text):
+              st = os.stat(p)
+              tmp = p + ".litellm-tmp"
+              with open(tmp, "w") as f:
+                  f.write(text)
+              os.chown(tmp, st.st_uid, st.st_gid)
+              os.chmod(tmp, st.st_mode & 0o7777)
+              os.replace(tmp, p)
+
+          def scan_for_key():
+              hits = []
+              for root, dirs, files in os.walk(home, followlinks=False):
+                  for fn in files:
+                      p = os.path.join(root, fn)
+                      try:
+                          if os.path.islink(p) or os.path.getsize(p) > 50 * 1024 * 1024:
+                              continue
+                          with open(p, "rb") as f:
+                              if key.encode() in f.read():
+                                  hits.append(p)
+                      except OSError:
+                          pass
+              return sorted(hits)
+
+          out["hits_before"] = scan_for_key()
+
+          # JSON files Claude Code keeps MCP servers in, plus anything JSON that holds the key.
+          json_files = set()
+          for c in [".claude.json"]:
+              if os.path.isfile(os.path.join(home, c)):
+                  json_files.add(os.path.join(home, c))
+          for p in out["hits_before"]:
+              b = os.path.basename(p)
+              if b.startswith(".claude.json") or "/.claude/backups/" in p or b == ".mcp.json" \
+                 or re.match(r"settings.*\.json$", b) or b.endswith(".json"):
+                  json_files.add(p)
+          for p in sorted(json_files):
+              try:
+                  data = json.load(open(p))
+              except (OSError, ValueError):
+                  continue
+              found = strip(data, os.path.relpath(p, home))
+              if found:
+                  out["json_entries"] += found
+                  if apply:
+                      backup(p)
+                      write_like(p, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+          # Shell rc lines that export a LiteLLM key.
+          rc_re = re.compile(r"^\s*(export\s+)?LITELLM_API_(TOKEN|KEY)\s*=")
+          rc_files = [os.path.join(home, f) for f in (".bashrc", ".profile", ".bash_profile", ".zshrc")]
+          envd = os.path.join(home, ".config/environment.d")
+          if os.path.isdir(envd):
+              rc_files += [os.path.join(envd, f) for f in sorted(os.listdir(envd)) if f.endswith(".conf")]
+          for p in rc_files:
+              if not os.path.isfile(p):
+                  continue
+              lines = open(p).read().splitlines(keepends=True)
+              keep = []
+              for i, l in enumerate(lines, 1):
+                  if rc_re.match(l):
+                      out["rc_lines"].append(f"{os.path.relpath(p, home)}:{i} {l.split('=')[0].strip()}")
+                  else:
+                      keep.append(l)
+              if apply and len(keep) != len(lines):
+                  backup(p)
+                  write_like(p, "".join(keep))
+
+          if apply:
+              out["hits_after"] = scan_for_key()
+              out["unhandled_hits"] = out["hits_after"]
+          else:
+              handled = {p for p in json_files}
+              out["unhandled_hits"] = [p for p in out["hits_before"] if p not in handled]
+          out["hits_before"] = [os.path.relpath(p, home) for p in out["hits_before"]]
+          out["hits_after"] = [os.path.relpath(p, home) for p in out["hits_after"]]
+          out["unhandled_hits"] = [os.path.relpath(p, home) for p in out["unhandled_hits"]]
+          print(json.dumps(out))
+      register: helper
+      changed_when: >-
+        ((helper.stdout | from_json).json_entries | length > 0) or
+        ((helper.stdout | from_json).rc_lines | length > 0)
+      check_mode: false
+      no_log: true
+
+    - name: What was found (paths and counts only, no key)
+      ansible.builtin.debug:
+        msg:
+          mode: "{{ (helper.stdout | from_json).mode }}"
+          files_with_key_before: "{{ (helper.stdout | from_json).hits_before }}"
+          mcp_entries: "{{ (helper.stdout | from_json).json_entries }}"
+          shell_rc_lines: "{{ (helper.stdout | from_json).rc_lines }}"
+          backups_written: "{{ (helper.stdout | from_json).backed_up | length }}"
+          files_with_key_after: "{{ (helper.stdout | from_json).hits_after }}"
+          not_handled_by_this_play: "{{ (helper.stdout | from_json).unhandled_hits }}"
+      when: helper.stdout is defined
+
+    - name: The helper itself must have succeeded
+      ansible.builtin.assert:
+        that:
+          - helper.rc == 0
+        fail_msg: "The locate/remove helper failed (output hidden, it may name a key). Run it again with care."
+        quiet: true
+
+    # ---- Verify ----
+
+    - name: No file under /home/lfoss may still hold the key
+      ansible.builtin.assert:
+        that:
+          - (helper.stdout | from_json).unhandled_hits | length == 0
+        fail_msg: >-
+          These files under /home/lfoss still hold the key and were not edited:
+          {{ (helper.stdout | from_json).unhandled_hits }}. Look at them by hand.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Read claude's ~/.claude.json again
+      ansible.builtin.slurp:
+        src: "{{ agent_home }}/.claude.json"
+      register: agent_claude_json_after
+      no_log: true
+
+    - name: claude's litellm-infra entry is untouched
+      ansible.builtin.assert:
+        that:
+          - (agent_claude_json_after.content | b64decode | from_json).mcpServers[mcp_name] ==
+            (agent_claude_json.content | b64decode | from_json).mcpServers[mcp_name]
+        fail_msg: "~claude/.claude.json's {{ mcp_name }} entry changed during the play."
+        quiet: true
+      no_log: true
