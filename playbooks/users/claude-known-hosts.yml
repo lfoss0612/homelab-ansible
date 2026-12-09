@@ -1,0 +1,62 @@
+---
+# Pin every fleet host's SSH host key into the claude account's known_hosts on desktop, by IP.
+#
+# Why (2026-12-09): claude on desktop reaches hosts read-only over `ssh claude@<ip>`. Many
+# <host>.home.lan names resolve to 10.0.3.1, the HAProxy in front of the web UIs, so SSH must
+# go by IP. ~claude/.ssh/known_hosts was seeded from lfoss's and had pdm, vscode and omv only
+# under names (or not at all), so `ssh claude@10.0.5.8` failed with "Host key verification
+# failed" and BatchMode cannot accept a new key. Accepting whatever key answers (accept-new)
+# would be trust-on-first-use; instead the keys are read over Ansible's own, already-trusted
+# connection from cockpit and written here.
+#
+# Re-runnable: a host whose key changed (rebuild) gets its entry replaced from that same
+# trusted source. Hosts that are down are skipped, not failed. api_managed hosts have no SSH.
+#
+# Usage: scripts/ansible-on-cockpit.sh playbook [--apply] playbooks/users/claude-known-hosts.yml
+
+- name: Read each host's ed25519 host key
+  hosts: all:!api_managed
+  become: false
+  gather_facts: true
+  gather_subset:
+    - "!all"
+    - "!min"
+    - ssh_pub_keys
+  ignore_unreachable: true
+  tasks:
+    - name: Note the host key fact (nothing to change here)
+      ansible.builtin.debug:
+        msg: "{{ 'ed25519 key read' if ansible_facts.ssh_host_key_ed25519_public is defined else 'no ed25519 host key' }}"
+
+- name: Pin the keys in ~claude/.ssh/known_hosts on desktop
+  hosts: claude_remote_control
+  become: true
+  gather_facts: false
+
+  vars:
+    agent_user: claude
+    agent_known_hosts: "/home/{{ agent_user }}/.ssh/known_hosts"
+    # Hosts whose key was read in the play above (reachable and with an ed25519 key).
+    agent_known_hosts_sources: >-
+      {{ groups['all'] | difference(groups['api_managed'] | default([]))
+         | map('extract', hostvars) | selectattr('ansible_facts', 'defined')
+         | selectattr('ansible_facts.ssh_host_key_ed25519_public', 'defined')
+         | map(attribute='inventory_hostname') | list }}
+
+  tasks:
+    - name: Pin the ed25519 host key by IP
+      ansible.builtin.known_hosts:
+        path: "{{ agent_known_hosts }}"
+        name: "{{ hostvars[item].ansible_host }}"
+        key: "{{ hostvars[item].ansible_host }} ssh-ed25519 {{ hostvars[item].ansible_facts.ssh_host_key_ed25519_public }}"
+        state: present
+      loop: "{{ agent_known_hosts_sources }}"
+      loop_control:
+        label: "{{ item }} ({{ hostvars[item].ansible_host }})"
+
+    - name: Keep known_hosts owned by claude
+      ansible.builtin.file:
+        path: "{{ agent_known_hosts }}"
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: "0600"
