@@ -225,6 +225,37 @@
   when: openclaw_manage_claude_user | bool
   tags: privileges
 
+# The key alone is not enough where sshd has an AllowGroups list. OpenMediaVault ships
+# `AllowGroups root _ssh`, so on omv claude's correct, from=-restricted key was refused with
+# "Permission denied (publickey)" and only ansible (in _ssh) could log in (found 2026-12-09).
+# Put claude and openclaw in whatever unprivileged groups sshd allows, so the login the key
+# above grants actually works. Login only: these groups confer nothing else. Privileged
+# groups are never added, and hosts without AllowGroups get nothing.
+- name: Read sshd's effective AllowGroups
+  ansible.builtin.command: sshd -T
+  register: common_sshd_effective
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  tags: privileges
+
+- name: Let claude and openclaw past sshd's AllowGroups (e.g. OpenMediaVault's _ssh)
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: "{{ common_ssh_login_groups }}"
+    append: true
+  loop: "{{ ([claude_user] if openclaw_manage_claude_user | bool else []) + ([openclaw_user] if openclaw_ssh_login | bool else []) }}"
+  when: common_ssh_login_groups | length > 0
+  vars:
+    common_ssh_login_groups: >-
+      {{ (common_sshd_effective.stdout_lines | default([])
+          | select('match', '^allowgroups ') | map('split') | flatten
+          | reject('equalto', 'allowgroups')
+          | reject('in', ['root', 'sudo', 'wheel', 'admin', 'ansible', 'lfoss', 'docker', 'lxd', 'libvirt'])
+          | list)
+         | intersect(ansible_facts.getent_group.keys() | list) }}
+  tags: privileges
+
 # --- Read-plane enforcement -------------------------------------------------
 # The agent observes; Ansible makes changes. Root capability here is a
 # write-plane grant and defeats that split. An unrestricted
