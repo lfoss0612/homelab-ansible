@@ -311,7 +311,9 @@
       block:
         - name: qm reboot
           ansible.builtin.command: "qm reboot {{ pve_vmid }} --timeout 300"
-          delegate_to: "{{ pve_hypervisor }}"
+          # default(): ansible-core 2.19 templates delegate_to before the block's `when`, so a host
+          # with no pve_hypervisor (pbs, the PVE nodes) failed here even with the block skipped.
+          delegate_to: "{{ pve_hypervisor | default(inventory_hostname) }}"
           changed_when: true
         - name: Wait for the guest to go down and come back
           ansible.builtin.wait_for_connection:
