@@ -39,6 +39,10 @@
 # Every kind: refuses unless the running kernel is not the newest (or reboot-required is set),
 # unless -e reboot_force=true; asserts dkms covers the kernel that will boot where dkms is in use
 # (the worker-2 NVIDIA trap); and after boot checks the kernel, failed units and the Zabbix agent.
+# Zabbix: just before the reboot the host (a hypervisor: with its guests) goes into a maintenance window
+# named "fleet-reboot <host>" (plus every Kubernetes host when a k8s node goes down), so the planned reboot does not page; it ends ~11 min after the checks pass,
+# or is deleted if the run fails. Needs maintenance.* on the API token's role; without it the run warns
+# and reboots anyway. -e reboot_zabbix_maintenance=false skips it.
 
 - name: Which hosts need a reboot
   hosts: "{{ 'localhost' if reboot_host is defined else 'all:!api_managed:!lxc:!cockpit.home.lan' }}"
@@ -101,6 +105,23 @@
     reboot_pve_k8s_guests: >-
       {{ groups['k8s'] | default([]) | map('extract', hostvars) | selectattr('pve_hypervisor', 'defined')
          | selectattr('pve_hypervisor', 'equalto', inventory_hostname) | map(attribute='inventory_hostname') | list }}
+    # Zabbix maintenance window (tasks/zabbix-maintenance.yml). A hypervisor's guests go down with it, so
+    # they are in the window too; Zabbix host names are the inventory names.
+    reboot_zbx_maint: "{{ reboot_zabbix_maintenance | default(true) | bool }}"
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    zbx_maint_name: "fleet-reboot {{ inventory_hostname }}"
+    zbx_maint_tail: 660
+    zbx_maint_base_hosts: >-
+      {{ [inventory_hostname] + (groups['all'] | map('extract', hostvars) | selectattr('pve_hypervisor', 'defined')
+         | selectattr('pve_hypervisor', 'equalto', inventory_hostname) | map(attribute='inventory_hostname') | list
+         if reboot_is_pve | bool else []) }}
+    # A reboot that takes a Kubernetes node down (the node itself, or its hypervisor) also trips cluster-wide
+    # alerts: pods and deployments short of replicas (cluster state on k8s-master), the other nodes, and the
+    # "Kubelet <node>" hosts Zabbix discovered. So the window then covers every Kubernetes host.
+    reboot_touches_k8s: "{{ reboot_is_k8s | bool or reboot_pve_k8s_guests | length > 0 }}"
+    zbx_maint_k8s_hosts: "{{ groups['k8s'] | default([]) if reboot_touches_k8s | bool else [] }}"
+    zbx_maint_search: "{{ ['Kubelet', 'Kubernetes', 'kube'] if reboot_touches_k8s | bool else [] }}"
   tasks:
     - name: Nothing to do without a host (the list above is the answer)
       ansible.builtin.meta: end_play
@@ -288,111 +309,144 @@
           reboot it{{ ' (drained already: uncordon with kubectl if you stop here, and scale YugabyteDB back up if it was stopped: kubectl -n yugabytedb scale sts/yb-master sts/yb-tserver --replicas=1)' if reboot_is_k8s | bool else '' }}.
       when: not (reboot_verify_only | default(false) | bool)
 
-    - name: Reboot, detached because this run depends on the host (control node)
-      ansible.builtin.command: systemd-run --on-active=20 --unit=fleet-reboot systemctl reboot
-      changed_when: true
-      when: >-
-        not (reboot_verify_only | default(false) | bool)
-        and reboot_is_pve | bool and (reboot_allow_control_node | default(false) | bool)
+    # Zabbix maintenance for the host (and, for a hypervisor, its guests) so the planned reboot does not
+    # page. Created only now, after every pre-check and the go-ahead, so a refused run leaves none behind.
+    # On success it is cut to zbx_maint_tail from the end of the checks (the "has been restarted"
+    # trigger stays open for 10 minutes of uptime); on failure it is deleted so the failure alerts.
+    # The detached control-node reboot keeps the full window; its -e reboot_verify_only=true run shortens it.
+    # -e reboot_zabbix_maintenance=false skips all of it.
+    - name: Put the host in Zabbix maintenance
+      ansible.builtin.include_tasks: tasks/zabbix-maintenance.yml
+      vars:
+        zbx_maint_action: start
+        zbx_maint_duration: "{{ 3600 if reboot_is_pve | bool else 1800 }}"
+        zbx_maint_hosts: "{{ (zbx_maint_base_hosts + zbx_maint_k8s_hosts) | unique | list }}"
+      when: reboot_zbx_maint | bool and not (reboot_verify_only | default(false) | bool)
 
-    - name: Stop here, this run is about to lose its connection
-      ansible.builtin.meta: end_host
-      when: >-
-        not (reboot_verify_only | default(false) | bool)
-        and reboot_is_pve | bool and (reboot_allow_control_node | default(false) | bool)
-
-    # -e reboot_via_hypervisor=true: restart the VM through Proxmox (qm reboot = clean ACPI shutdown, then a
-    # fresh QEMU start). A reboot from inside the guest keeps the old QEMU process, so pending hardware
-    # changes (memory, balloon, cpu) are only applied this way.
-    - name: Reboot through the hypervisor (applies pending VM config), then wait for it
-      when: >-
-        not (reboot_verify_only | default(false) | bool)
-        and (reboot_via_hypervisor | default(false) | bool) and not reboot_is_pve | bool
+    - name: Reboot and post-checks (the Zabbix window is removed if any of this fails)
       block:
-        - name: qm reboot
-          ansible.builtin.command: "qm reboot {{ pve_vmid }} --timeout 300"
-          # default(): ansible-core 2.19 templates delegate_to before the block's `when`, so a host
-          # with no pve_hypervisor (pbs, the PVE nodes) failed here even with the block skipped.
-          delegate_to: "{{ pve_hypervisor | default(inventory_hostname) }}"
+        - name: Reboot, detached because this run depends on the host (control node)
+          ansible.builtin.command: systemd-run --on-active=20 --unit=fleet-reboot systemctl reboot
           changed_when: true
-        - name: Wait for the guest to go down and come back
-          ansible.builtin.wait_for_connection:
-            delay: 40
-            timeout: 900
+          when: >-
+            not (reboot_verify_only | default(false) | bool)
+            and reboot_is_pve | bool and (reboot_allow_control_node | default(false) | bool)
 
-    - name: Reboot and wait for it to come back
-      ansible.builtin.reboot:
-        reboot_timeout: "{{ 1800 if reboot_is_pve | bool else 900 }}"
-        msg: "fleet-reboot.yml"
-      when: >-
-        not (reboot_verify_only | default(false) | bool)
-        and not ((reboot_via_hypervisor | default(false) | bool) and not reboot_is_pve | bool)
+        - name: Stop here, this run is about to lose its connection
+          ansible.builtin.meta: end_host
+          when: >-
+            not (reboot_verify_only | default(false) | bool)
+            and reboot_is_pve | bool and (reboot_allow_control_node | default(false) | bool)
 
-    # ---------------------------------------------------------------- post-checks
-    - name: Post-boot kernel and state
-      ansible.builtin.shell:
-        cmd: |
-          echo "kernel=$(uname -r)"
-          echo "failed_units=$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | paste -sd, -)"
-          systemctl is-active zabbix-agent2 2>/dev/null | sed 's/^/zabbix_agent2=/' || true
-          [ -f /var/run/reboot-required ] && echo reboot_still_required=yes || echo reboot_still_required=no
-        executable: /bin/bash
-      register: reboot_after
-      changed_when: false
-      check_mode: false
+        # -e reboot_via_hypervisor=true: restart the VM through Proxmox (qm reboot = clean ACPI shutdown, then a
+        # fresh QEMU start). A reboot from inside the guest keeps the old QEMU process, so pending hardware
+        # changes (memory, balloon, cpu) are only applied this way.
+        - name: Reboot through the hypervisor (applies pending VM config), then wait for it
+          when: >-
+            not (reboot_verify_only | default(false) | bool)
+            and (reboot_via_hypervisor | default(false) | bool) and not reboot_is_pve | bool
+          block:
+            - name: qm reboot
+              ansible.builtin.command: "qm reboot {{ pve_vmid }} --timeout 300"
+              # default(): ansible-core 2.19 templates delegate_to before the block's `when`, so a host
+              # with no pve_hypervisor (pbs, the PVE nodes) failed here even with the block skipped.
+              delegate_to: "{{ pve_hypervisor | default(inventory_hostname) }}"
+              changed_when: true
+            - name: Wait for the guest to go down and come back
+              ansible.builtin.wait_for_connection:
+                delay: 40
+                timeout: 900
 
-    - name: Show it
-      ansible.builtin.debug:
-        msg: "{{ reboot_after.stdout_lines }}"
+        - name: Reboot and wait for it to come back
+          ansible.builtin.reboot:
+            reboot_timeout: "{{ 1800 if reboot_is_pve | bool else 900 }}"
+            msg: "fleet-reboot.yml"
+          when: >-
+            not (reboot_verify_only | default(false) | bool)
+            and not ((reboot_via_hypervisor | default(false) | bool) and not reboot_is_pve | bool)
 
-    - name: Check it booted the kernel it should have
-      ansible.builtin.assert:
-        that: "('kernel=' ~ reboot_expected_kernel) in reboot_after.stdout_lines"
-        fail_msg: >-
-          Expected {{ reboot_expected_kernel }}, got
-          {{ reboot_after.stdout_lines | select('match', '^kernel=') | first }}. Check the boot pin and the ESP.
-      # A dry run skips the reboot, so the host is still on the old kernel and this would always fail.
-      when: not (reboot_verify_only | default(false) | bool) and not ansible_check_mode
-
-    - name: Proxmox host post-checks
-      when: reboot_is_pve | bool
-      block:
-        - name: Wait for quorum and the guests
-          ansible.builtin.shell: "pvecm status | awk '/Quorate/{print $2}'; (qm list; pct list) 2>/dev/null | awk '$3==\"running\"||$2==\"running\"' | wc -l"
-          register: reboot_pve_after
-          until: reboot_pve_after.stdout_lines[0] | default('') == 'Yes'
-          retries: 30
-          delay: 10
+        # ---------------------------------------------------------------- post-checks
+        - name: Post-boot kernel and state
+          ansible.builtin.shell:
+            cmd: |
+              echo "kernel=$(uname -r)"
+              echo "failed_units=$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | paste -sd, -)"
+              systemctl is-active zabbix-agent2 2>/dev/null | sed 's/^/zabbix_agent2=/' || true
+              [ -f /var/run/reboot-required ] && echo reboot_still_required=yes || echo reboot_still_required=no
+            executable: /bin/bash
+          register: reboot_after
           changed_when: false
           check_mode: false
 
         - name: Show it
           ansible.builtin.debug:
-            msg: "quorate={{ reboot_pve_after.stdout_lines[0] }}, running guests={{ reboot_pve_after.stdout_lines[1] | default('?') }}"
+            msg: "{{ reboot_after.stdout_lines }}"
 
-    - name: Kubernetes post-checks and uncordon
-      when: reboot_is_k8s | bool
-      ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
-      vars:
-        k8s_node: "{{ inventory_hostname }}"
+        - name: Check it booted the kernel it should have
+          ansible.builtin.assert:
+            that: "('kernel=' ~ reboot_expected_kernel) in reboot_after.stdout_lines"
+            fail_msg: >-
+              Expected {{ reboot_expected_kernel }}, got
+              {{ reboot_after.stdout_lines | select('match', '^kernel=') | first }}. Check the boot pin and the ESP.
+          # A dry run skips the reboot, so the host is still on the old kernel and this would always fail.
+          when: not (reboot_verify_only | default(false) | bool) and not ansible_check_mode
 
-    # The three k8s nodes cannot be polled for the pending count (their Zabbix agent is a pod with no apt):
-    # a host timer pushes it hourly, and "Execute now" does not reach a pushed item. Run the push now.
-    - name: Push the pending-package count to Zabbix now (k8s nodes)
-      ansible.builtin.command: systemctl start os-update-push.service
-      changed_when: true
-      failed_when: false
-      when: >-
-        reboot_is_k8s | bool and not ansible_check_mode and not (reboot_verify_only | default(false) | bool)
-      # lint-check-mode: ignore (guarded by when: not ansible_check_mode)
+        - name: Proxmox host post-checks
+          when: reboot_is_pve | bool
+          block:
+            - name: Wait for quorum and the guests
+              ansible.builtin.shell: "pvecm status | awk '/Quorate/{print $2}'; (qm list; pct list) 2>/dev/null | awk '$3==\"running\"||$2==\"running\"' | wc -l"
+              register: reboot_pve_after
+              until: reboot_pve_after.stdout_lines[0] | default('') == 'Yes'
+              retries: 30
+              delay: 10
+              changed_when: false
+              check_mode: false
 
-    - name: Kubernetes guest of this hypervisor, bring it back
-      when: reboot_is_pve | bool and reboot_pve_k8s_guests | length == 1 and not (reboot_verify_only | default(false) | bool)
-      ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
-      vars:
-        k8s_node: "{{ reboot_pve_k8s_guests[0] }}"
-        # the guest boots with hot-plugged memory and RKE2 waits for it: allow about 20 minutes
-        k8s_ready_retries: 80
+            - name: Show it
+              ansible.builtin.debug:
+                msg: "quorate={{ reboot_pve_after.stdout_lines[0] }}, running guests={{ reboot_pve_after.stdout_lines[1] | default('?') }}"
+
+        - name: Kubernetes post-checks and uncordon
+          when: reboot_is_k8s | bool
+          ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
+          vars:
+            k8s_node: "{{ inventory_hostname }}"
+
+        # The three k8s nodes cannot be polled for the pending count (their Zabbix agent is a pod with no apt):
+        # a host timer pushes it hourly, and "Execute now" does not reach a pushed item. Run the push now.
+        - name: Push the pending-package count to Zabbix now (k8s nodes)
+          ansible.builtin.command: systemctl start os-update-push.service
+          changed_when: true
+          failed_when: false
+          when: >-
+            reboot_is_k8s | bool and not ansible_check_mode and not (reboot_verify_only | default(false) | bool)
+          # lint-check-mode: ignore (guarded by when: not ansible_check_mode)
+
+        - name: Kubernetes guest of this hypervisor, bring it back
+          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length == 1 and not (reboot_verify_only | default(false) | bool)
+          ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
+          vars:
+            k8s_node: "{{ reboot_pve_k8s_guests[0] }}"
+            # the guest boots with hot-plugged memory and RKE2 waits for it: allow about 20 minutes
+            k8s_ready_retries: 80
+
+        - name: Shorten the Zabbix maintenance window now the host is back and checked
+          ansible.builtin.include_tasks: tasks/zabbix-maintenance.yml
+          vars:
+            zbx_maint_action: shorten
+          when: reboot_zbx_maint | bool
+
+      rescue:
+        - name: Delete the Zabbix maintenance window so the failure alerts
+          ansible.builtin.include_tasks: tasks/zabbix-maintenance.yml
+          vars:
+            zbx_maint_action: remove
+          when: reboot_zbx_maint | bool
+
+        - name: Fail with the original error
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_task.name | default('a reboot step') }} failed: {{ ansible_failed_result.msg | default(ansible_failed_result) }}"
 
 # Last step for a single-host run: ask Zabbix to poll the os.update items on the host that was just
 # rebooted, so the Patch / Update Status dashboard (reboot required, pending) is fresh now. It never fails
