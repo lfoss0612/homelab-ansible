@@ -17,7 +17,8 @@
 # Notifications stop because the action's "Pause operations for suppressed problems" is on (the 7.x default).
 #
 # Needs from the caller: zabbix_url, zabbix_api_token, zbx_maint_name, zbx_maint_hosts (Zabbix host
-# names), and for start zbx_maint_duration, for shorten zbx_maint_tail.
+# names), and for start zbx_maint_duration, for shorten zbx_maint_tail. Optional zbx_maint_search: substrings
+# of Zabbix host names to add (any match), for hosts the inventory does not know by name.
 # The token's role (ansible-admin) must allow maintenance.get, maintenance.create, maintenance.update
 # and maintenance.delete. no_log on every call: an error message can carry the Authorization header.
 - name: Zabbix maintenance ({{ zbx_maint_action }})
@@ -86,9 +87,32 @@
           no_log: true
           failed_when: zbx_maint_hostlookup.json is not defined or zbx_maint_hostlookup.json.error is defined
 
+        # Hosts Zabbix discovered itself and the inventory does not name, such as "Kubelet <node>".
+        - name: Look up the hosts matching zbx_maint_search
+          ansible.builtin.uri:
+            url: "{{ zabbix_url }}/api_jsonrpc.php"
+            method: POST
+            body_format: json
+            headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+            body:
+              jsonrpc: "2.0"
+              method: host.get
+              params:
+                output: [hostid, host, maintenance_status]
+                search: {host: "{{ zbx_maint_search }}"}
+                searchByAny: true
+              id: 7
+          register: zbx_maint_searchlookup
+          check_mode: false
+          no_log: true
+          failed_when: zbx_maint_searchlookup.json is not defined or zbx_maint_searchlookup.json.error is defined
+          when: zbx_maint_search | default([]) | length > 0
+
         - name: Hosts that exist in Zabbix
           ansible.builtin.set_fact:
-            zbx_maint_found: "{{ zbx_maint_hostlookup.json.result }}"
+            zbx_maint_found: >-
+              {{ (zbx_maint_hostlookup.json.result + (zbx_maint_searchlookup.json.result | default([])))
+                 | unique(attribute='hostid') | list }}
             zbx_maint_since: "{{ now().timestamp() | int - 60 }}"
 
         - name: Say what the window covers

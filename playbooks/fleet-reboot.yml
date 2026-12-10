@@ -40,7 +40,7 @@
 # unless -e reboot_force=true; asserts dkms covers the kernel that will boot where dkms is in use
 # (the worker-2 NVIDIA trap); and after boot checks the kernel, failed units and the Zabbix agent.
 # Zabbix: just before the reboot the host (a hypervisor: with its guests) goes into a maintenance window
-# named "fleet-reboot <host>", so the planned reboot does not page; it ends ~11 min after the checks pass,
+# named "fleet-reboot <host>" (plus every Kubernetes host when a k8s node goes down), so the planned reboot does not page; it ends ~11 min after the checks pass,
 # or is deleted if the run fails. Needs maintenance.* on the API token's role; without it the run warns
 # and reboots anyway. -e reboot_zabbix_maintenance=false skips it.
 
@@ -112,10 +112,16 @@
     zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
     zbx_maint_name: "fleet-reboot {{ inventory_hostname }}"
     zbx_maint_tail: 660
-    zbx_maint_hosts: >-
+    zbx_maint_base_hosts: >-
       {{ [inventory_hostname] + (groups['all'] | map('extract', hostvars) | selectattr('pve_hypervisor', 'defined')
          | selectattr('pve_hypervisor', 'equalto', inventory_hostname) | map(attribute='inventory_hostname') | list
          if reboot_is_pve | bool else []) }}
+    # A reboot that takes a Kubernetes node down (the node itself, or its hypervisor) also trips cluster-wide
+    # alerts: pods and deployments short of replicas (cluster state on k8s-master), the other nodes, and the
+    # "Kubelet <node>" hosts Zabbix discovered. So the window then covers every Kubernetes host.
+    reboot_touches_k8s: "{{ reboot_is_k8s | bool or reboot_pve_k8s_guests | length > 0 }}"
+    zbx_maint_k8s_hosts: "{{ groups['k8s'] | default([]) if reboot_touches_k8s | bool else [] }}"
+    zbx_maint_search: "{{ ['Kubelet', 'Kubernetes', 'kube'] if reboot_touches_k8s | bool else [] }}"
   tasks:
     - name: Nothing to do without a host (the list above is the answer)
       ansible.builtin.meta: end_play
@@ -314,6 +320,7 @@
       vars:
         zbx_maint_action: start
         zbx_maint_duration: "{{ 3600 if reboot_is_pve | bool else 1800 }}"
+        zbx_maint_hosts: "{{ (zbx_maint_base_hosts + zbx_maint_k8s_hosts) | unique | list }}"
       when: reboot_zbx_maint | bool and not (reboot_verify_only | default(false) | bool)
 
     - name: Reboot and post-checks (the Zabbix window is removed if any of this fails)
