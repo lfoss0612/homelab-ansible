@@ -105,6 +105,73 @@
     - openclaw_device_auth_bypass_fix is changed
     - not ansible_check_mode
 
+# Browser Relay legacy auth. browser.extensionRelay.allowLegacyAuth defaults to
+# true "for one migration window", so pre-v2 Chrome extensions and CDP clients
+# can still log in with the relay key as a Bearer/Basic header or a token
+# WebSocket subprotocol. `openclaw doctor` warns about it from 2026.11.x on
+# (checkId browser.extension_relay_legacy_auth). Nothing in this homelab pairs
+# a pre-v2 client, so pin it to openclaw_gateway_browser_relay_allow_legacy_auth
+# (false) rather than wait for upstream to flip the default. Same
+# read/compare/set/verify shape and runuser reasoning as the device-auth tasks.
+- name: Read browser.extensionRelay.allowLegacyAuth
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u {{ openclaw_user }} --
+      {{ openclaw_npm_prefix.stdout | trim }}/bin/openclaw
+      config get browser.extensionRelay.allowLegacyAuth --json
+  register: openclaw_relay_legacy_auth
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: openclaw_state_dir.stat.exists
+
+# An unset key makes `config get` exit non-zero; the effective value is then the
+# upstream default (true), so an rc != 0 also means "needs setting".
+- name: Set browser.extensionRelay.allowLegacyAuth
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u {{ openclaw_user }} --
+      {{ openclaw_npm_prefix.stdout | trim }}/bin/openclaw
+      config set browser.extensionRelay.allowLegacyAuth
+      {{ openclaw_gateway_browser_relay_allow_legacy_auth | bool | to_json }} --strict-json
+  register: openclaw_relay_legacy_auth_fix
+  changed_when: openclaw_relay_legacy_auth_fix.rc == 0
+  when:
+    - openclaw_state_dir.stat.exists
+    - >-
+      openclaw_relay_legacy_auth.rc != 0 or
+      (openclaw_relay_legacy_auth.stdout | from_json)
+      != (openclaw_gateway_browser_relay_allow_legacy_auth | bool)
+  notify: restart openclaw gateway
+
+- name: Re-read browser.extensionRelay.allowLegacyAuth to confirm the write landed
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u {{ openclaw_user }} --
+      {{ openclaw_npm_prefix.stdout | trim }}/bin/openclaw
+      config get browser.extensionRelay.allowLegacyAuth --json
+  register: openclaw_relay_legacy_auth_verify
+  # lint-check-mode: ignore (only runs when the write above changed something, never under --check)
+  changed_when: false
+  when:
+    - openclaw_relay_legacy_auth_fix is changed
+    - not ansible_check_mode
+
+- name: Assert browser.extensionRelay.allowLegacyAuth matches the pin
+  ansible.builtin.assert:
+    that:
+      - >-
+        (openclaw_relay_legacy_auth_verify.stdout | from_json)
+        == (openclaw_gateway_browser_relay_allow_legacy_auth | bool)
+    fail_msg: >-
+      Set reported success but browser.extensionRelay.allowLegacyAuth is
+      {{ openclaw_relay_legacy_auth_verify.stdout | default('(unreadable)') }}.
+      Check that the CLI ran as {{ openclaw_user }} and not root.
+    quiet: true
+  when:
+    - openclaw_relay_legacy_auth_fix is changed
+    - not ansible_check_mode
+
 # --- State migration on a package change -------------------------------------
 # A new OpenClaw can change the on-disk state schema (SQLite, pairing stores,
 # config), and `openclaw doctor --fix` is what migrates it -- but only with the
