@@ -75,6 +75,8 @@ opnsense_api_ca_file: /usr/local/share/ca-certificates/home-lan-ca.crt
 # Grant ONLY:
 #   - System: Configuration: Backups   (required by /core/backup/download/this)
 #   - Services: Unbound DNS
+#   - Firewall: Automation: Filter, Firewall: Automation: Source NAT
+#     (only for playbooks/opnsense-farm-tv-exit.yml)
 #
 # Then store both values here, encrypted. ansible.cfg already points at
 # /etc/ansible-vault-password, so no --vault-password-file is needed:
