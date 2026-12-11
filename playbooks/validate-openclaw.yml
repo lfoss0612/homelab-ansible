@@ -382,12 +382,21 @@
     #                  "message": "..."}]}
     #
     # Exit is 1 whenever findings exist, so rc is not a useful assertion.
+    #
+    # gateway.auth.token is an env SecretRef (OPENCLAW_GATEWAY_AUTH_TOKEN) that
+    # only exists inside openclaw-gateway.service (see approve-openclaw-nodes.yml).
+    # Without it here, doctor's core/doctor/gateway-auth check reports "Gateway
+    # token is managed via SecretRef and is currently unavailable" -- a false
+    # warning about this shell, not the gateway. Supplying the same vaulted value
+    # lets doctor check the real token; runuser keeps inherited env.
     - name: Run openclaw doctor (read-only lint)
       ansible.builtin.command:
         cmd: >-
           runuser -u {{ openclaw_user }} --
           /usr/bin/timeout -s KILL {{ openclaw_validate_timeout }}
           {{ openclaw_cli }} doctor --lint --json --non-interactive
+      environment:
+        OPENCLAW_GATEWAY_AUTH_TOKEN: "{{ openclaw_gateway_token }}"
       register: openclaw_doctor
       changed_when: false
       check_mode: false
@@ -415,9 +424,12 @@
              | selectattr('severity', 'equalto', 'warning') | list }}
 
     # Reported, not asserted. `ok` is false whenever any finding exists, and the
-    # current warnings are accepted configuration (plaintext gateway.auth.token,
-    # gateway bound to 0.0.0.0). Gating on `ok` would leave this play permanently
-    # red and therefore useless. Errors do gate.
+    # one expected warning is accepted configuration: gateway.bind_network_accessible
+    # (`--bind lan`, needed because the nodes reach the gateway over the LAN;
+    # token auth is on). The SecretRef and legacy browser-relay warnings were
+    # removed 2026-12 (env above; gateway role pins allowLegacyAuth=false), so
+    # anything else showing up here is new. Gating on `ok` would leave this play
+    # permanently red and therefore useless. Errors do gate.
     - name: Report doctor warnings
       ansible.builtin.debug:
         msg: >-

@@ -16,6 +16,12 @@ openclaw_gateway_port: 18789
 openclaw_gateway_trusted_proxies: []
 openclaw_gateway_trusted_proxies_min_version: "2026.9.0"
 
+# browser.extensionRelay.allowLegacyAuth. Upstream defaults it to true for a
+# migration window and doctor warns while it is on. false refuses pre-v2 Browser
+# Relay clients (old Chrome extension builds, CDP clients sending the relay key
+# as a Bearer header). Set true only if such a client must keep working.
+openclaw_gateway_browser_relay_allow_legacy_auth: false
+
 # State-migration step, run when this role changes the installed package.
 #
 # openclaw_migrate_discard_legacy_agent_db: move ~/.openclaw/agents/*/agent/
