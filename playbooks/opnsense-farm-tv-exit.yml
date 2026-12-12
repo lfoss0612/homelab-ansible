@@ -1,0 +1,196 @@
+---
+# Let the farm TV use home's internet connection through the Farm_vpn tunnel.
+#
+# Why: YouTube places the farm TV (GL.iNet LAN 192.168.8.0/24, linked to home by
+# OPNsense WireGuard instance Farm_vpn, wg2, UDP 51821) in Toledo. Lester wants it
+# to appear at home. The GL.iNet sends only the TV's traffic into the tunnel (a
+# "Specified Devices -> All Targets" VPN tunnel). Today OPNsense only lets farm
+# traffic reach home subnets, so this play adds the two missing pieces:
+#
+#   1. a pass rule on the WireGuard interface group: farm TV -> any
+#   2. an outbound (source) NAT rule on WAN for the same sources, translated to
+#      the WAN address, so replies come back
+#
+# Both are created through OPNsense's firewall automation API (Firewall >
+# Automation > Filter / Source NAT in the GUI), identified by their description.
+# They are created when missing and otherwise left alone; there is no delete
+# path. Rollback: disable or delete the two "farm-tv-exit" rules in the GUI, or
+# restore the pre-write config.xml backup this play takes.
+#
+# Two sources are allowed because the GL.iNet tunnel may or may not masquerade:
+# with IP Masquerading off (site-to-site) the TV arrives as 192.168.8.117, with
+# it on, as the router's tunnel address 10.10.2.2.
+#
+# GATES (both required to write; otherwise the play only reports):
+#   - opnsense_firewall_api_key/_secret filled in group_vars/network_appliances.yml.
+#     By Lester's choice (2026-12-12) this is the opnsense MCP server's API key,
+#     which already has write access; it needs Backups plus Firewall automation
+#     (Filter, Source NAT) privileges. It is kept in its own variables so the
+#     Unbound play, which uses opnsense_api_key, never picks it up.
+#   - -e confirm_opnsense_firewall=true on the command line, every run.
+#     Deliberately not confirm_opnsense_write, which means "router DNS".
+#
+# Usage (via scripts/ansible-on-cockpit.sh):
+#   playbook playbooks/opnsense-farm-tv-exit.yml                       # dry run
+#   playbook --apply playbooks/opnsense-farm-tv-exit.yml -e confirm_opnsense_firewall=true
+
+- name: Farm TV exits through home WAN
+  hosts: network_appliances
+  # ansible_connection is local; see group_vars/network_appliances.yml.
+  become: false
+  gather_facts: true
+
+  vars:
+    farm_tv_sources:
+      - 192.168.8.117/32   # the TV, reserved on the GL.iNet
+      - 10.10.2.2/32       # the GL.iNet's tunnel address, if it masquerades
+    # "wireguard" is OPNsense's built-in interface group for all WireGuard
+    # instances, so this works whether or not wg2 has its own assignment.
+    farm_tv_filter_interface: wireguard
+    farm_tv_nat_interface: wan
+    farm_tv_api_auth: &auth
+      url_username: "{{ opnsense_firewall_api_key }}"
+      url_password: "{{ opnsense_firewall_api_secret }}"
+      force_basic_auth: true
+      validate_certs: true
+      ca_path: "{{ opnsense_api_ca_file }}"
+      timeout: 60
+
+  tasks:
+    - name: Assert API credentials are present
+      ansible.builtin.assert:
+        that:
+          - opnsense_firewall_api_key | default('') | length > 0
+          - opnsense_firewall_api_secret | default('') | length > 0
+        fail_msg: >-
+          opnsense_firewall_api_key/_secret are empty in
+          group_vars/network_appliances.yml. See the comment there for the
+          one-line encrypt_string command. Nothing was changed.
+        quiet: true
+
+    - name: Read existing automation filter rules
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/firewall/filter/search_rule?searchPhrase=farm-tv-exit"
+        method: GET
+        <<: *auth
+        status_code: [200]
+      register: farm_tv_filter_existing
+      no_log: true
+      check_mode: false
+
+    - name: Read existing source NAT rules
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/firewall/source_nat/search_rule?searchPhrase=farm-tv-exit"
+        method: GET
+        <<: *auth
+        status_code: [200]
+      register: farm_tv_nat_existing
+      no_log: true
+      check_mode: false
+
+    - name: Work out which rules are missing
+      ansible.builtin.set_fact:
+        farm_tv_filter_missing: >-
+          {{ farm_tv_sources | reject('in', farm_tv_filter_existing.json.rows
+             | map(attribute='source_net') | list) | list }}
+        farm_tv_nat_missing: >-
+          {{ farm_tv_sources | reject('in', farm_tv_nat_existing.json.rows
+             | map(attribute='source_net') | list) | list }}
+        farm_tv_write: "{{ confirm_opnsense_firewall | default(false) | bool }}"
+
+    - name: Report what would change
+      ansible.builtin.debug:
+        msg: >-
+          Pass rules to add on {{ farm_tv_filter_interface }}: {{ farm_tv_filter_missing }}.
+          Outbound NAT rules to add on {{ farm_tv_nat_interface }}: {{ farm_tv_nat_missing }}.
+          {{ '' if farm_tv_write else 'Not writing: pass -e confirm_opnsense_firewall=true.' }}
+
+    - name: Back up the OPNsense config before writing
+      ansible.builtin.include_tasks: tasks/opnsense-backup-config.yml
+      when:
+        - farm_tv_write | bool
+        - (farm_tv_filter_missing + farm_tv_nat_missing) | length > 0
+
+    - name: Add pass rule farm TV -> any
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/firewall/filter/add_rule"
+        method: POST
+        <<: *auth
+        body_format: json
+        body:
+          rule:
+            enabled: "1"
+            action: pass
+            quick: "1"
+            interface: "{{ farm_tv_filter_interface }}"
+            direction: in
+            ipprotocol: inet
+            protocol: any
+            source_net: "{{ item }}"
+            destination_net: any
+            description: "farm-tv-exit: farm TV to internet via home ({{ item }})"
+        status_code: [200]
+      loop: "{{ farm_tv_filter_missing }}"
+      register: farm_tv_filter_added
+      failed_when: farm_tv_filter_added.json.result | default('') != 'saved'
+      no_log: true
+      when:
+        - farm_tv_write | bool
+        - opnsense_backup_ok | default(false) | bool
+
+    - name: Add outbound NAT farm TV -> WAN address
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/firewall/source_nat/add_rule"
+        method: POST
+        <<: *auth
+        body_format: json
+        body:
+          rule:
+            enabled: "1"
+            interface: "{{ farm_tv_nat_interface }}"
+            ipprotocol: inet
+            protocol: any
+            source_net: "{{ item }}"
+            destination_net: any
+            target: "{{ farm_tv_nat_interface }}ip"
+            description: "farm-tv-exit: NAT farm TV to WAN address ({{ item }})"
+        status_code: [200]
+      loop: "{{ farm_tv_nat_missing }}"
+      register: farm_tv_nat_added
+      failed_when: farm_tv_nat_added.json.result | default('') != 'saved'
+      no_log: true
+      when:
+        - farm_tv_write | bool
+        - opnsense_backup_ok | default(false) | bool
+
+    - name: Apply the firewall configuration
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/firewall/filter/apply"
+        method: POST
+        <<: *auth
+        status_code: [200]
+      no_log: true
+      when:
+        - farm_tv_write | bool
+        - opnsense_backup_ok | default(false) | bool
+        - (farm_tv_filter_missing + farm_tv_nat_missing) | length > 0
+        - not ansible_check_mode
+
+    # Proof that the change did not cut the API (and so the GUI path) off.
+    - name: Confirm the API still answers after apply
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/firewall/source_nat/search_rule?searchPhrase=farm-tv-exit"
+        method: GET
+        <<: *auth
+        status_code: [200]
+      register: farm_tv_after
+      no_log: true
+      check_mode: false
+      when:
+        - farm_tv_write | bool
+        - not ansible_check_mode
+
+    - name: Report the rules now present
+      ansible.builtin.debug:
+        msg: "farm-tv-exit NAT rules on the box: {{ farm_tv_after.json.rows | map(attribute='source_net') | list }}"
+      when: farm_tv_after is not skipped and farm_tv_after.json is defined
