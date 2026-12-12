@@ -75,8 +75,6 @@ opnsense_api_ca_file: /usr/local/share/ca-certificates/home-lan-ca.crt
 # Grant ONLY:
 #   - System: Configuration: Backups   (required by /core/backup/download/this)
 #   - Services: Unbound DNS
-#   - Firewall: Automation: Filter, Firewall: Automation: Source NAT
-#     (only for playbooks/opnsense-farm-tv-exit.yml)
 #
 # Then store both values here, encrypted. ansible.cfg already points at
 # /etc/ansible-vault-password, so no --vault-password-file is needed:
@@ -95,6 +93,22 @@ opnsense_api_ca_file: /usr/local/share/ca-certificates/home-lan-ca.crt
 # without them.
 opnsense_api_key: ""
 opnsense_api_secret: ""
+
+# Firewall write credential for playbooks/opnsense-farm-tv-exit.yml ONLY.
+# Lester's choice (2026-12-12): reuse the opnsense MCP server's API key (the
+# in-cluster Secret mcp/opnsense-mcp-env) rather than create a new user. That
+# breaks the one-credential-per-caller rule above on purpose: revoking it also
+# breaks the MCP server, and the OPNsense audit log cannot tell them apart.
+# Separate variables so the Unbound play never uses this key.
+#
+# Fill in on a machine that has kubectl and the vault password, without the raw
+# values ever being printed:
+#   for k in KEY SECRET; do kubectl -n mcp get secret opnsense-mcp-env \
+#     -o jsonpath="{.data.OPNSENSE_API_$k}" | base64 -d | ansible-vault \
+#     encrypt_string --stdin-name "opnsense_firewall_api_$(echo $k | tr A-Z a-z)"; done
+# and paste the two `!vault |` blocks below, replacing these lines.
+opnsense_firewall_api_key: ""
+opnsense_firewall_api_secret: ""
 
 # A third, separate API user — `zabbix-vpn-status` — for the Zabbix HTTP agent
 # items that poll OpenVPN/WireGuard status directly (zabbix-opnsense-vpn-

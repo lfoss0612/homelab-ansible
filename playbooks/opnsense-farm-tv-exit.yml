@@ -22,10 +22,11 @@
 # it on, as the router's tunnel address 10.10.2.2.
 #
 # GATES (both required to write; otherwise the play only reports):
-#   - ansible-writer API credentials filled in group_vars/network_appliances.yml,
-#     with the privileges listed there PLUS "Firewall: Automation: Filter" and
-#     "Firewall: Automation: Source NAT" (and "Firewall: Rules: apply" if your
-#     OPNsense version lists it separately)
+#   - opnsense_firewall_api_key/_secret filled in group_vars/network_appliances.yml.
+#     By Lester's choice (2026-12-12) this is the opnsense MCP server's API key,
+#     which already has write access; it needs Backups plus Firewall automation
+#     (Filter, Source NAT) privileges. It is kept in its own variables so the
+#     Unbound play, which uses opnsense_api_key, never picks it up.
 #   - -e confirm_opnsense_firewall=true on the command line, every run.
 #     Deliberately not confirm_opnsense_write, which means "router DNS".
 #
@@ -48,8 +49,8 @@
     farm_tv_filter_interface: wireguard
     farm_tv_nat_interface: wan
     farm_tv_api_auth: &auth
-      url_username: "{{ opnsense_api_key }}"
-      url_password: "{{ opnsense_api_secret }}"
+      url_username: "{{ opnsense_firewall_api_key }}"
+      url_password: "{{ opnsense_firewall_api_secret }}"
       force_basic_auth: true
       validate_certs: true
       ca_path: "{{ opnsense_api_ca_file }}"
@@ -59,12 +60,12 @@
     - name: Assert API credentials are present
       ansible.builtin.assert:
         that:
-          - opnsense_api_key | default('') | length > 0
-          - opnsense_api_secret | default('') | length > 0
+          - opnsense_firewall_api_key | default('') | length > 0
+          - opnsense_firewall_api_secret | default('') | length > 0
         fail_msg: >-
-          opnsense_api_key/opnsense_api_secret (the ansible-writer user) are empty
-          in group_vars/network_appliances.yml. Create the API key and add it with
-          ansible-vault encrypt_string as described there. Nothing was changed.
+          opnsense_firewall_api_key/_secret are empty in
+          group_vars/network_appliances.yml. See the comment there for the
+          one-line encrypt_string command. Nothing was changed.
         quiet: true
 
     - name: Read existing automation filter rules
