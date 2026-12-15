@@ -11,7 +11,8 @@
 # Keys are the OMV cron job uuids (/etc/cron.d/openmediavault-userdefined). A fourth user job,
 # Sun 02:30, is disabled and left alone. The monthly ZFS scrub (00:24 on the 1st) belongs to the
 # ZFS plugin, not to these jobs, and is left to shift to 00:24 UTC.
+# OMV's Cron RPC keeps hour and minute as lists of strings (multi-select in the web UI).
 tz_omv_cron_moves:
-  0e9e26b1-a8b9-4524-9d03-66bc7685fde7: {from: {hour: "1", minute: "0"}, to: {hour: "6", minute: "0"}}    # daily
-  32664b22-5a9d-11ec-8834-6f00f75b23ee: {from: {hour: "1", minute: "30"}, to: {hour: "6", minute: "30"}}  # Sundays
-  ffbc1af6-ce84-4a6c-856d-031f93a3591b: {from: {hour: "0", minute: "0"}, to: {hour: "5", minute: "0"}}    # 1st of month
+  0e9e26b1-a8b9-4524-9d03-66bc7685fde7: {from: {hour: ["1"], minute: ["0"]}, to: {hour: ["6"], minute: ["0"]}}    # daily
+  32664b22-5a9d-11ec-8834-6f00f75b23ee: {from: {hour: ["1"], minute: ["30"]}, to: {hour: ["6"], minute: ["30"]}}  # Sundays
+  ffbc1af6-ce84-4a6c-856d-031f93a3591b: {from: {hour: ["0"], minute: ["0"]}, to: {hour: ["5"], minute: ["0"]}}    # 1st of month

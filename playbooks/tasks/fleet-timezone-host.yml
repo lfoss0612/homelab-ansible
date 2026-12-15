@@ -103,9 +103,9 @@
 - name: Every OMV cron job must be at its Eastern or its UTC time
   ansible.builtin.assert:
     that: >-
-      {'hour': (item.stdout | from_json).hour | string, 'minute': (item.stdout | from_json).minute | string}
+      {'hour': (item.stdout | from_json).hour, 'minute': (item.stdout | from_json).minute}
       in [item.item.value.from, item.item.value.to]
-    fail_msg: "OMV cron {{ item.item.key }} is at {{ (item.stdout | from_json).hour }}:{{ (item.stdout | from_json).minute }}"
+    fail_msg: "OMV cron {{ item.item.key }} is at hour {{ (item.stdout | from_json).hour }} minute {{ (item.stdout | from_json).minute }}, expected {{ item.item.value.from }} or {{ item.item.value.to }}"
     quiet: true
   loop: "{{ tz_omv_cron_state }}"
   loop_control:
@@ -118,7 +118,7 @@
       vzdump: "{% for s in tz_vzdump_state if s.0 == s.1.value.from %}{{ s.1.key }}: {{ s.0 }} -> {{ s.1.value.to }}; {% endfor %}"
       root_cron: "{{ tz_root_cron_moves | default([]) | selectattr('from', 'in', tz_crontab_lines) | map(attribute='to') | list }}"
       pbs_jobs: "{% for j in tz_pbs_job_moves | default([]) if tz_pbs_jobs[j.id] == j.from %}{{ j.id }}: {{ j.from }} -> {{ j.to }}; {% endfor %}"
-      omv_cron: "{% for c in tz_omv_cron_state if {'hour': (c.stdout | from_json).hour | string, 'minute': (c.stdout | from_json).minute | string} == c.item.value.from %}{{ c.item.key }} -> {{ c.item.value.to.hour }}:{{ c.item.value.to.minute }}; {% endfor %}"
+      omv_cron: "{% for c in tz_omv_cron_state if {'hour': (c.stdout | from_json).hour, 'minute': (c.stdout | from_json).minute} == c.item.value.from %}{{ c.item.key }} -> {{ c.item.value.to.hour | join(',') }}:{{ c.item.value.to.minute | join(',') }}; {% endfor %}"
 
 # ---------------------------------------------------------------- change
 - name: Move vzdump jobs to their UTC schedule
@@ -163,14 +163,15 @@
   loop_control:
     label: "{{ item.item.key }}"
   when: >-
-    {'hour': (item.stdout | from_json).hour | string, 'minute': (item.stdout | from_json).minute | string}
+    {'hour': (item.stdout | from_json).hour, 'minute': (item.stdout | from_json).minute}
     == item.item.value.from
   changed_when: true
   register: tz_omv_cron_set
 
 - name: Set the timezone (OMV config database)
   ansible.builtin.command:
-    argv: [omv-rpc, -u, admin, System, setTimeSettings, "{{ (tz_omv_time_now.stdout | from_json) | combine({'timezone': tz_target}) | to_json }}"]
+    # getTimeSettings also returns a read-only `date` block; send only the settable fields back.
+    argv: [omv-rpc, -u, admin, System, setTimeSettings, "{{ (tz_omv_time_now.stdout | from_json) | dict2items | rejectattr('key', 'equalto', 'date') | items2dict | combine({'timezone': tz_target}) | to_json }}"]
   when:
     - tz_omv_rpc.stat.exists
     - tz_current != tz_target
