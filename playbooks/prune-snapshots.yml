@@ -8,6 +8,10 @@
 #       -e prune_older_than_days=14 -e prune_confirm=true -e snapshot_targets=openclaw.home.lan
 #       deletes the pre-* snapshots older than 14 days on those guests.
 #
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/prune-snapshots.yml \
+#       -e prune_only_name=pre-example-20261215 -e prune_confirm=true -e snapshot_targets=opnsense.home.lan
+#       deletes exactly that one pre-* snapshot, whatever its age, and nothing else.
+#
 # Only snapshots whose name starts with pre- are ever touched; snapshots you made by hand under
 # other names are left alone. Deletion needs BOTH --apply on the wrapper and prune_confirm=true.
 # Guests that use the vzdump method have no snapshots here (their backups live on PBS, with their
@@ -20,6 +24,7 @@
   vars:
     prune_older_than_days: 14
     prune_confirm: false
+    prune_only_name: ''
   tasks:
     - name: Skip hosts that are not Proxmox guests with snapshots
       ansible.builtin.meta: end_host
@@ -35,7 +40,7 @@
           {%- set out = [] -%}
           {%- for s in pve_snapshots if s.name.startswith('pre-') -%}
           {%- set age = ((now - (s.snaptime | default(now))) / 86400) | round(1) -%}
-          {%- set _ = out.append({'name': s.name, 'age_days': age, 'old': age > (prune_older_than_days | int)}) -%}
+          {%- set _ = out.append({'name': s.name, 'age_days': age, 'old': (s.name == prune_only_name) if (prune_only_name | length > 0) else (age > (prune_older_than_days | int))}) -%}
           {%- endfor -%}
           {{ out }}
 
@@ -44,7 +49,7 @@
         msg: >-
           {{ inventory_hostname }} ({{ pve_kind }} {{ pve_vmid }}):
           {% for s in pve_pre_snapshots %}{{ s.name }} {{ s.age_days }}d{{ ' OLD' if s.old else '' }}{{ '; ' if not loop.last else '' }}{% endfor %}
-          (limit {{ prune_older_than_days }} days)
+          ({{ ('only ' ~ prune_only_name) if (prune_only_name | length > 0) else ('limit ' ~ prune_older_than_days ~ ' days') }})
       when: pve_pre_snapshots | length > 0
 
     - name: Delete the old pre-change snapshots
