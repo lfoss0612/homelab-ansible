@@ -1,0 +1,61 @@
+---
+# Put every host on `fleet_timezone` (group_vars/all.yml: Etc/UTC; desktop keeps America/New_York
+# through its host_vars), and in the same run rewrite the wall-clock schedules that must keep their
+# real-world time (tz_*_moves in host_vars) so nothing shifts by the 5h offset.
+#
+# Lester, 2026-12-09/15: whole fleet on UTC except desktop. Schedules were inventoried with
+# `probe schedules` (scripts/probes/schedules.sh) and the convert/let-shift list was approved
+# 2026-12-15. Stock housekeeping (apt, logrotate, fstrim, ZFS trim/scrub cron, pmlogger...) is
+# deliberately left to shift.
+#
+# Per host, nothing changes until every check passes: each schedule must still read its `from`
+# (Eastern) or already its `to` (UTC) value; anything else stops the host as drift. Then the
+# schedules move, the timezone changes, and cron/pvescheduler/proxmox-backup-proxy are restarted
+# or reloaded so they pick up the new zone. Re-running is a no-op.
+#
+# omv (OpenMediaVault) is changed only through omv-rpc + Config applyChanges, because OMV owns its
+# timezone and cron jobs in its config database and rewrites the files from it.
+#
+# pbs: the imported smart-selftest-schedule.yml and pbs-gc-schedule.yml re-apply SMART tests and
+# GC, whose host_vars values are already UTC. Run pbs in the same session as this change.
+#
+# Roll out one host at a time, dry run first (pve-router also needs -e confirm_pve_router=true):
+#   scripts/ansible-on-cockpit.sh playbook playbooks/fleet-timezone.yml --limit openclaw.home.lan
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/fleet-timezone.yml --limit openclaw.home.lan
+# Order used: openclaw, omv, pve-ai, pve, pve-router, pbs (the UTC hosts are already no-ops).
+# Before pve/pve-ai/pve-router/pbs, check nothing is backing up: probe backups-running.
+
+- name: Fleet timezone
+  hosts: all:!api_managed:!openclaw_optional
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+
+  tasks:
+    - name: Guard pve-router
+      ansible.builtin.import_tasks: tasks/confirm-pve-router.yml
+
+    - name: Timezone and schedule moves for this host
+      ansible.builtin.include_tasks: tasks/fleet-timezone-host.yml
+
+
+# desktop may be powered off; when it is up it is a no-op (it stays on America/New_York).
+- name: Fleet timezone (intermittently-powered hosts)
+  hosts: openclaw_optional
+  become: true
+  gather_facts: false
+  ignore_unreachable: true
+
+  tasks:
+    - name: Timezone and schedule moves for this host
+      ansible.builtin.include_tasks: tasks/fleet-timezone-host.yml
+
+
+# pbs only (their own host patterns; skipped when --limit excludes pbs). Their host_vars values are
+# UTC, so they must run right after pbs itself moved, which this ordering guarantees.
+- name: SMART self-test schedule in UTC
+  ansible.builtin.import_playbook: smart-selftest-schedule.yml
+
+- name: PBS GC schedule in UTC
+  ansible.builtin.import_playbook: pbs-gc-schedule.yml

@@ -18,3 +18,7 @@ openclaw_networkd_migrate_from_nm: true
 # NetworkManager wrote before it was disabled (nameserver 10.10.5.1, no
 # chattr +i). No blocker found; same shape as pbs's rollout.
 openclaw_resolved_standardize: true
+
+# The one exception to the fleet's UTC timezone (group_vars/all.yml): desktop is Lester's
+# interactive workstation and stays on his local time (decided 2026-12-09).
+fleet_timezone: America/New_York

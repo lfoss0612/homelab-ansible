@@ -15,7 +15,7 @@
 # on the backup10tb disks kept ending "Aborted by host" at 90% remaining. A
 # drive that drops to standby mid-test aborts it. The guard sets the drive's
 # standby (spin-down) timer to off via SAT passthrough at boot and every
-# Tuesday 03:45 -- ahead of smartd's 04:xx long-test slot -- because the
+# Tuesday 08:45 UTC (03:45 Eastern) -- ahead of smartd's 09:xx UTC long-test slot -- because the
 # setting is volatile and is lost whenever the USB enclosure power-cycles.
 # The drives' APM levels (128/164) already exclude standby; this covers the
 # standby timer itself. A sleep timer inside the enclosure's own bridge
@@ -102,7 +102,7 @@
 
           [Timer]
           OnBootSec=2min
-          OnCalendar=Tue *-*-* 03:45
+          OnCalendar=Tue *-*-* 08:45
           AccuracySec=1min
 
           [Install]

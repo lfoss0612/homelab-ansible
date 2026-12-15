@@ -1,0 +1,231 @@
+---
+# Per-host body of playbooks/fleet-timezone.yml. Reads first (check_mode: false, so a dry run sees
+# real values), asserts every schedule is at `from` or `to`, then changes. Under --check the
+# command tasks that change things are skipped and the "planned" debug shows what would change.
+
+# ---------------------------------------------------------------- read
+- name: Read the current timezone
+  ansible.builtin.command: timedatectl show -p Timezone --value
+  register: tz_now
+  changed_when: false
+  check_mode: false
+
+- name: Is this host OpenMediaVault
+  ansible.builtin.stat:
+    path: /usr/sbin/omv-rpc
+  register: tz_omv_rpc
+
+- name: Read vzdump job schedules (jobs.cfg is cluster-wide; only this node's jobs are listed)
+  ansible.builtin.command:
+    argv: [pvesh, get, "/cluster/backup/{{ item.key }}", --output-format, json]
+  loop: "{{ tz_vzdump_moves | default({}) | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: tz_vzdump_now
+  changed_when: false
+  check_mode: false
+
+- name: Read root's crontab
+  ansible.builtin.command: crontab -l -u root
+  register: tz_crontab_now
+  changed_when: false
+  check_mode: false
+  failed_when: tz_crontab_now.rc not in [0, 1]
+  when: tz_root_cron_moves is defined
+
+- name: Read PBS prune and verify jobs
+  ansible.builtin.command:
+    argv: [proxmox-backup-manager, "{{ item }}", list, --output-format, json]
+  loop: "{{ tz_pbs_job_moves | default([]) | map(attribute='kind') | unique | list }}"
+  register: tz_pbs_now
+  changed_when: false
+  check_mode: false
+
+- name: Read OMV time settings
+  ansible.builtin.command:
+    argv: [omv-rpc, -u, admin, System, getTimeSettings]
+  register: tz_omv_time_now
+  changed_when: false
+  check_mode: false
+  when: tz_omv_rpc.stat.exists
+
+- name: Read OMV cron jobs to move
+  ansible.builtin.command:
+    argv: [omv-rpc, -u, admin, Cron, get, "{{ {'uuid': item.key} | to_json }}"]
+  loop: "{{ tz_omv_cron_moves | default({}) | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: tz_omv_cron_now
+  changed_when: false
+  check_mode: false
+  when: tz_omv_rpc.stat.exists
+
+# ---------------------------------------------------------------- work out what changes
+- name: Work out the changes
+  ansible.builtin.set_fact:
+    # OMV's timezone list is PHP's, which names UTC "UTC", not "Etc/UTC".
+    tz_target: "{{ ('UTC' if fleet_timezone == 'Etc/UTC' else fleet_timezone) if tz_omv_rpc.stat.exists else fleet_timezone }}"
+    tz_current: "{{ (tz_omv_time_now.stdout | from_json).timezone if tz_omv_rpc.stat.exists else tz_now.stdout | trim }}"
+    tz_vzdump_state: >-
+      {{ tz_vzdump_now.results | default([]) | map(attribute='stdout') | map('from_json')
+         | map(attribute='schedule') | zip(tz_vzdump_now.results | default([]) | map(attribute='item')) | list }}
+    tz_crontab_lines: "{{ (tz_crontab_now.stdout | default('')).splitlines() }}"
+    tz_pbs_jobs: >-
+      {{ tz_pbs_now.results | default([]) | map(attribute='stdout') | map('from_json') | flatten
+         | items2dict(key_name='id', value_name='schedule') }}
+    tz_omv_cron_state: "{{ tz_omv_cron_now.results | default([]) | selectattr('stdout', 'defined') | list }}"
+
+- name: Every vzdump job must be at its Eastern or its UTC schedule
+  ansible.builtin.assert:
+    that: item.0 in [item.1.value.from, item.1.value.to]
+    fail_msg: "{{ item.1.key }}: schedule is '{{ item.0 }}', expected '{{ item.1.value.from }}' or '{{ item.1.value.to }}'"
+    quiet: true
+  loop: "{{ tz_vzdump_state }}"
+  loop_control:
+    label: "{{ item.1.key }}"
+
+- name: Every root cron line must be at its Eastern or its UTC time
+  ansible.builtin.assert:
+    that: item.from in tz_crontab_lines or item.to in tz_crontab_lines
+    fail_msg: "root crontab has neither '{{ item.from }}' nor '{{ item.to }}'"
+    quiet: true
+  loop: "{{ tz_root_cron_moves | default([]) }}"
+
+- name: Every PBS prune/verify job must be at its Eastern or its UTC schedule
+  ansible.builtin.assert:
+    that: tz_pbs_jobs[item.id] | default('missing') in [item.from, item.to]
+    fail_msg: "{{ item.kind }} {{ item.id }}: schedule is '{{ tz_pbs_jobs[item.id] | default('missing') }}', expected '{{ item.from }}' or '{{ item.to }}'"
+    quiet: true
+  loop: "{{ tz_pbs_job_moves | default([]) }}"
+  loop_control:
+    label: "{{ item.kind }} {{ item.id }}"
+
+- name: Every OMV cron job must be at its Eastern or its UTC time
+  ansible.builtin.assert:
+    that: >-
+      {'hour': (item.stdout | from_json).hour | string, 'minute': (item.stdout | from_json).minute | string}
+      in [item.item.value.from, item.item.value.to]
+    fail_msg: "OMV cron {{ item.item.key }} is at {{ (item.stdout | from_json).hour }}:{{ (item.stdout | from_json).minute }}"
+    quiet: true
+  loop: "{{ tz_omv_cron_state }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+
+- name: Planned changes on this host
+  ansible.builtin.debug:
+    msg:
+      timezone: "{{ tz_current }} -> {{ tz_target }}{{ ' (no change)' if tz_current == tz_target else '' }}"
+      vzdump: "{% for s in tz_vzdump_state if s.0 == s.1.value.from %}{{ s.1.key }}: {{ s.0 }} -> {{ s.1.value.to }}; {% endfor %}"
+      root_cron: "{{ tz_root_cron_moves | default([]) | selectattr('from', 'in', tz_crontab_lines) | map(attribute='to') | list }}"
+      pbs_jobs: "{% for j in tz_pbs_job_moves | default([]) if tz_pbs_jobs[j.id] == j.from %}{{ j.id }}: {{ j.from }} -> {{ j.to }}; {% endfor %}"
+      omv_cron: "{% for c in tz_omv_cron_state if {'hour': (c.stdout | from_json).hour | string, 'minute': (c.stdout | from_json).minute | string} == c.item.value.from %}{{ c.item.key }} -> {{ c.item.value.to.hour }}:{{ c.item.value.to.minute }}; {% endfor %}"
+
+# ---------------------------------------------------------------- change
+- name: Move vzdump jobs to their UTC schedule
+  ansible.builtin.command:
+    argv: [pvesh, set, "/cluster/backup/{{ item.1.key }}", --schedule, "{{ item.1.value.to }}"]
+  loop: "{{ tz_vzdump_state }}"
+  loop_control:
+    label: "{{ item.1.key }}: {{ item.0 }} -> {{ item.1.value.to }}"
+  when: item.0 == item.1.value.from
+  changed_when: true
+  register: tz_vzdump_set
+
+- name: Work out root's new crontab (only the listed lines change, everything else is kept)
+  ansible.builtin.set_fact:
+    tz_crontab_new: >-
+      {% set ns = namespace(lines=tz_crontab_lines) %}{% for m in tz_root_cron_moves | default([]) %}{% set ns.lines = ns.lines | map('regex_replace', '^' ~ (m.from | regex_escape) ~ '$', m.to) | list %}{% endfor %}{{ ns.lines }}
+
+- name: Move root cron lines to their UTC time
+  ansible.builtin.command:
+    cmd: crontab -u root -
+    stdin: "{{ tz_crontab_new | join('\n') }}"
+  when:
+    - tz_root_cron_moves is defined
+    - tz_root_cron_moves | selectattr('from', 'in', tz_crontab_lines) | list | length > 0
+  changed_when: true
+  register: tz_cron_set
+
+- name: Move PBS prune/verify jobs to their UTC schedule
+  ansible.builtin.command:
+    argv: [proxmox-backup-manager, "{{ item.kind }}", update, "{{ item.id }}", --schedule, "{{ item.to }}"]
+  loop: "{{ tz_pbs_job_moves | default([]) }}"
+  loop_control:
+    label: "{{ item.kind }} {{ item.id }}: {{ item.from }} -> {{ item.to }}"
+  when: tz_pbs_jobs[item.id] == item.from
+  changed_when: true
+  register: tz_pbs_set
+
+- name: Move OMV cron jobs to their UTC time (OMV config database)
+  ansible.builtin.command:
+    argv: [omv-rpc, -u, admin, Cron, set, "{{ (item.stdout | from_json) | combine(item.item.value.to) | to_json }}"]
+  loop: "{{ tz_omv_cron_state }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when: >-
+    {'hour': (item.stdout | from_json).hour | string, 'minute': (item.stdout | from_json).minute | string}
+    == item.item.value.from
+  changed_when: true
+  register: tz_omv_cron_set
+
+- name: Set the timezone (OMV config database)
+  ansible.builtin.command:
+    argv: [omv-rpc, -u, admin, System, setTimeSettings, "{{ (tz_omv_time_now.stdout | from_json) | combine({'timezone': tz_target}) | to_json }}"]
+  when:
+    - tz_omv_rpc.stat.exists
+    - tz_current != tz_target
+  changed_when: true
+  register: tz_omv_time_set
+
+- name: Apply the OMV configuration changes (what the web UI's Apply does)
+  ansible.builtin.command:
+    argv: [omv-rpc, -u, admin, Config, applyChanges, '{"modules": [], "force": false}']
+  when: tz_omv_cron_set is changed or tz_omv_time_set is changed
+  changed_when: true
+  register: tz_omv_applied
+
+- name: Set the timezone
+  ansible.builtin.command:
+    argv: [timedatectl, set-timezone, "{{ tz_target }}"]
+  when:
+    - not tz_omv_rpc.stat.exists
+    - tz_current != tz_target
+  changed_when: true
+  register: tz_set
+
+# cron reads the zone only at start; pvescheduler and proxmox-backup-proxy compute their next
+# run times in local time. Restart/reload them whenever this host's zone or schedules changed.
+- name: Restart cron so it runs in the new zone
+  ansible.builtin.systemd_service:
+    name: cron
+    state: restarted
+  when: tz_set is changed or tz_omv_applied is changed or tz_cron_set is changed
+
+- name: Restart pvescheduler so vzdump jobs use the new zone
+  ansible.builtin.systemd_service:
+    name: pvescheduler
+    state: restarted
+  when:
+    - tz_vzdump_moves is defined
+    - tz_set is changed or tz_vzdump_set is changed
+
+- name: Reload proxmox-backup-proxy so PBS jobs use the new zone
+  ansible.builtin.systemd_service:
+    name: proxmox-backup-proxy
+    state: reloaded
+  when:
+    - tz_pbs_job_moves is defined
+    - tz_set is changed or tz_pbs_set is changed
+
+# ---------------------------------------------------------------- verify (real runs only)
+- name: Read the timezone back
+  ansible.builtin.command: timedatectl show -p Timezone --value
+  register: tz_after
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: The host must now be on its fleet timezone
+  ansible.builtin.assert:
+    that: tz_after.stdout | trim in ([fleet_timezone, tz_target] | unique)
+    fail_msg: "timezone is {{ tz_after.stdout }} after the change, expected {{ fleet_timezone }}"
+  when: not ansible_check_mode
