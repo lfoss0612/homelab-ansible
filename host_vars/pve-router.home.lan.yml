@@ -55,6 +55,17 @@ proxmox_protected_vmids: [106]
 # task file refuses a value that would disable it.
 #
 # Requires BOTH -e confirm_pve_router=true AND -e confirm_protected_vmids=true.
+#
+# cores (added 2026-12-15) is the first real change here and is NOT a no-op:
+# the live VM had cores: 2 while net0 and net1 both carry queues=4, so half of
+# each NIC's queues had no vCPU of their own (see homelab-vault VMs/opnsense.md).
+# 4 matches the queues and stays inside affinity 2-11 (P-core threads).
+# CPU hotplug is off, so `qm set --cores` only stages the value as pending:
+# the running router is not touched, and `qm config` (pending view) reads 4 so
+# the verify step passes. It takes effect at the next FULL shutdown + start of
+# VM 106 from Proxmox (a guest reboot does not apply it), which is a short
+# whole-house outage -- do that by hand in a window, with an OPNsense config
+# backup first.
 proxmox_qm_config:
   - vmid: 106   # OPNsense — the house router
     settings:
@@ -62,6 +73,7 @@ proxmox_qm_config:
       startup: "order=1"
       protection: 1
       tags: "opnsense"
+      cores: 4
 
 # Owner decision 2026-11-17 was: no claude automation user here. Reversed 2026-12-07 (Lester:
 # "claude and openclaw should have readonly access to all the hosts"): claude and openclaw get
