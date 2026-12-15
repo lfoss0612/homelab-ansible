@@ -113,12 +113,24 @@
 # a pre-v2 client, so pin it to openclaw_gateway_browser_relay_allow_legacy_auth
 # (false) rather than wait for upstream to flip the default. Same
 # read/compare/set/verify shape and runuser reasoning as the device-auth tasks.
+#
+# While the gateway runs, `openclaw config get/set` goes through it and needs
+# gateway auth. gateway.auth.token is an env SecretRef that only exists inside
+# openclaw-gateway.service, so without the env below the set fails with
+# GATEWAY_SECRET_REF_UNAVAILABLE (hit on the first apply, 2026-12-15; a dry run
+# can't catch it because the set never runs). Same vaulted value as
+# approve-openclaw-nodes.yml and validate-openclaw.yml; the CLI's error names
+# OPENCLAW_GATEWAY_TOKEN as the explicit override, so both are set. runuser
+# keeps inherited env.
 - name: Read browser.extensionRelay.allowLegacyAuth
   ansible.builtin.command:
     cmd: >-
       runuser -u {{ openclaw_user }} --
       {{ openclaw_npm_prefix.stdout | trim }}/bin/openclaw
       config get browser.extensionRelay.allowLegacyAuth --json
+  environment:
+    OPENCLAW_GATEWAY_AUTH_TOKEN: "{{ openclaw_gateway_token }}"
+    OPENCLAW_GATEWAY_TOKEN: "{{ openclaw_gateway_token }}"
   register: openclaw_relay_legacy_auth
   changed_when: false
   check_mode: false
@@ -134,6 +146,9 @@
       {{ openclaw_npm_prefix.stdout | trim }}/bin/openclaw
       config set browser.extensionRelay.allowLegacyAuth
       {{ openclaw_gateway_browser_relay_allow_legacy_auth | bool | to_json }} --strict-json
+  environment:
+    OPENCLAW_GATEWAY_AUTH_TOKEN: "{{ openclaw_gateway_token }}"
+    OPENCLAW_GATEWAY_TOKEN: "{{ openclaw_gateway_token }}"
   register: openclaw_relay_legacy_auth_fix
   changed_when: openclaw_relay_legacy_auth_fix.rc == 0
   when:
@@ -150,6 +165,9 @@
       runuser -u {{ openclaw_user }} --
       {{ openclaw_npm_prefix.stdout | trim }}/bin/openclaw
       config get browser.extensionRelay.allowLegacyAuth --json
+  environment:
+    OPENCLAW_GATEWAY_AUTH_TOKEN: "{{ openclaw_gateway_token }}"
+    OPENCLAW_GATEWAY_TOKEN: "{{ openclaw_gateway_token }}"
   register: openclaw_relay_legacy_auth_verify
   # lint-check-mode: ignore (only runs when the write above changed something, never under --check)
   changed_when: false
