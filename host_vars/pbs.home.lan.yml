@@ -22,11 +22,13 @@ openclaw_resolved_standardize: true
 #     under a long test at the same time;
 #   - short tests weekly, Wednesday noon.
 # smartd regex fields are T/MM/DD/d/HH (d: 1=Mon .. 7=Sun).
+# Hours are UTC since the fleet moved to UTC (2026-12, playbooks/fleet-timezone.yml): 17 and 09
+# are the same real-world times as the original 12 and 04 Eastern (EST); the days are unchanged.
 smart_selftest_disks:
   - id: usb-TerraMas_TDAS_VH0SA7DM-0:0        # WD101EFBX, previously sde
-    schedule: "(S/../../3/12|L/../(1[5-9]|2[01])/2/04)"   # long: 3rd Tuesday
+    schedule: "(S/../../3/17|L/../(1[5-9]|2[01])/2/09)"   # long: 3rd Tuesday
   - id: usb-TerraMas_TDAS_WD-BC0P5TTJ-0:0     # WD100EFGX, previously sdd
-    schedule: "(S/../../3/12|L/../2[2-8]/2/04)"           # long: 4th Tuesday
+    schedule: "(S/../../3/17|L/../2[2-8]/2/09)"           # long: 4th Tuesday
 
 
 # PBS garbage-collection schedule per datastore, applied by
@@ -36,7 +38,24 @@ smart_selftest_disks:
 # staggered, to stay clear of: vzdump 01:00-~04:00, prune/verify 03:00-03:31,
 # ZFS TRIM/scrub (1st/2nd Sunday 00:24), SMART long tests (Tuesday ~04:04) and
 # short tests (Wednesday ~12:04). PBS's default 24h5m GC safety margin is kept.
+# Times are UTC since the fleet moved to UTC (2026-12, playbooks/fleet-timezone.yml): the same
+# real-world times as the original thu 05:00 / 05:45 / 06:30 Eastern (EST).
 pbs_gc_schedules:
-  host_backups: "thu 05:00"     # ~65G
-  vm_backups: "thu 05:45"       # ~2.2T, largest
-  photo_backups: "thu 06:30"    # ~464G
+  host_backups: "thu 10:00"     # ~65G
+  vm_backups: "thu 10:45"       # ~2.2T, largest
+  photo_backups: "thu 11:30"    # ~464G
+
+# -----------------------
+# Wall-clock schedules converted to UTC when this host moves to fleet_timezone (Etc/UTC), applied
+# by playbooks/fleet-timezone.yml in the same run as the timezone change. from = the schedule as
+# it ran on Eastern time, to = the same real-world time in UTC (EST + 5h). The play changes an item
+# only while it still reads `from`, leaves it at `to`, and stops on anything else (drift).
+# GC (pbs_gc_schedules) and SMART (smart_selftest_disks) above are already in UTC and are
+# re-applied by their own playbooks, which fleet-timezone.yml imports.
+tz_pbs_job_moves:
+  - {kind: prune-job, id: host_backups-prune, from: "03:00", to: "08:00"}
+  - {kind: prune-job, id: photo_backups-prune, from: "03:15", to: "08:15"}
+  - {kind: prune-job, id: vm_backups-prune, from: "03:30", to: "08:30"}
+  - {kind: verify-job, id: v-35887ebf-ea99, from: "03:01", to: "08:01"}
+  - {kind: verify-job, id: v-bc0671c4-083f, from: "03:16", to: "08:16"}
+  - {kind: verify-job, id: v-441803be-a0c7, from: "03:31", to: "08:31"}

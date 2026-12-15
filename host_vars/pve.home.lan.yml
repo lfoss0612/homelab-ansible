@@ -85,3 +85,14 @@ proxmox_qm_config:
 # average of 80-85 C while ~95% idle. `balance_performance` still reaches full
 # boost under load; it just stops boosting on every tiny wake-up.
 cpu_epp_preference: balance_performance
+
+# -----------------------
+# Wall-clock schedules converted to UTC when this host moves to fleet_timezone (Etc/UTC), applied
+# by playbooks/fleet-timezone.yml in the same run as the timezone change. from = the schedule as
+# it ran on Eastern time, to = the same real-world time in UTC (EST + 5h). The play changes an item
+# only while it still reads `from`, leaves it at `to`, and stops on anything else (drift).
+tz_vzdump_moves:          # /etc/pve/jobs.cfg jobs whose node is pve
+  backup-cd7d2b13-c651: {from: "02:00", to: "07:00"}
+  backup-e9cf0015-4f64: {from: "sun 02:30", to: "sun 07:30"}
+tz_root_cron_moves:       # root's crontab, host config backup
+  - {from: "30 1 * * * /etc/scripts/backup-host.sh", to: "30 6 * * * /etc/scripts/backup-host.sh"}

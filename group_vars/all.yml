@@ -14,3 +14,10 @@ openclaw_force_reinstall: false
 # host whose repo differs, and a repo suite that does not match the host's release (a `noble` suite
 # left on a `resolute` host after a release upgrade). Bump together with the server.
 zabbix_agent_repo_major: "7.4"
+
+# -----------------------
+# Timezone every host runs in, applied by playbooks/fleet-timezone.yml (Lester, 2026-12-09/15:
+# the whole fleet on UTC, except desktop, his workstation, which stays on New York time; see
+# host_vars/desktop.home.lan.yml). Wall-clock schedules that must keep their real-world time
+# were rewritten in UTC in the same change (tz_*_moves in host_vars).
+fleet_timezone: Etc/UTC

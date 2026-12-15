@@ -61,3 +61,13 @@ proxmox_qm_config:
     settings:
       memory: 24576   # ceiling, halved from 49152 2026-09-27 (see note above)
       balloon: 8192    # floor, halved from 24576 2026-09-27 (see note above)
+
+# -----------------------
+# Wall-clock schedules converted to UTC when this host moves to fleet_timezone (Etc/UTC), applied
+# by playbooks/fleet-timezone.yml in the same run as the timezone change. from = the schedule as
+# it ran on Eastern time, to = the same real-world time in UTC (EST + 5h). The play changes an item
+# only while it still reads `from`, leaves it at `to`, and stops on anything else (drift).
+tz_vzdump_moves:          # /etc/pve/jobs.cfg jobs whose node is pve-ai
+  backup-bad69cb6-c033: {from: "01:30", to: "06:30"}
+tz_root_cron_moves:       # root's crontab, host config backup
+  - {from: "00 1 * * * /etc/scripts/backup-host.sh", to: "00 6 * * * /etc/scripts/backup-host.sh"}

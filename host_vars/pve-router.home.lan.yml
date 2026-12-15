@@ -68,3 +68,14 @@ proxmox_qm_config:
 # the same read-only login as everywhere else (key from desktop / the openclaw VM, log-reading
 # groups, no sudo). Changes still go through Ansible and git only.
 openclaw_manage_claude_user: true
+
+# -----------------------
+# Wall-clock schedules converted to UTC when this host moves to fleet_timezone (Etc/UTC), applied
+# by playbooks/fleet-timezone.yml in the same run as the timezone change. from = the schedule as
+# it ran on Eastern time, to = the same real-world time in UTC (EST + 5h). The play changes an item
+# only while it still reads `from`, leaves it at `to`, and stops on anything else (drift).
+tz_vzdump_moves:          # /etc/pve/jobs.cfg jobs whose node is pve-router
+  backup-9500b0ba-68fc: {from: "sun 01:30", to: "sun 06:30"}
+  backup-25d28287-3974: {from: "sat 01:00", to: "sat 06:00"}
+tz_root_cron_moves:       # root's crontab, host config backup
+  - {from: "30 0 * * * /etc/scripts/backup-host.sh", to: "30 5 * * * /etc/scripts/backup-host.sh"}
