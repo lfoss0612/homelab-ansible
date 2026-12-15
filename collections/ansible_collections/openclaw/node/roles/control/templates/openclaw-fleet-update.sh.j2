@@ -51,7 +51,10 @@ cd "$ANSIBLE_DIR"
 
 before=$(git rev-parse HEAD)
 log "pulling $ANSIBLE_DIR (currently ${before:0:7})"
-git pull --ff-only
+# main only. A bare `git pull` fetches every branch, and one deleted-on-merge
+# branch racing the fetch ("cannot lock ref refs/remotes/origin/fix/...",
+# 2026-12-13) killed the whole run before any playbook started.
+git pull --ff-only origin main
 after=$(git rev-parse HEAD)
 
 if [ "$before" = "$after" ]; then
