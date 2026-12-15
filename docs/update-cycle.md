@@ -49,6 +49,11 @@ scripts/ansible-on-cockpit.sh playbook --apply playbooks/fleet-reboot.yml -e reb
 Longhorn detach, Ready, uncordon), Proxmox (quorum survives, boot pin versus newest kernel), PBS (no
 running tasks), omv (no NFS clients), dkms built for the kernel that will boot. Order: guests, workers,
 control plane, PBS, then the hypervisors, pve-router last.
+LXC containers (pdm, cockpit) are refused by `fleet-reboot.yml`: they share the host's kernel, so only a
+dbus/systemd/libc update leaves them with a reboot-required flag. Clear it with
+`playbooks/lxc-restart.yml -e lxc_restart_host=<ct> [-e lxc_restart_go=true]` (`pct reboot` through the
+hypervisor, waits for SSH, re-polls Zabbix). cockpit is refused there because it runs the play: use
+`sudo pct reboot <vmid>` on its hypervisor by hand.
 Verify after each: kernel is the expected one, no new failed units, `post-release-upgrade-check.yml`.
 `os-update.yml` and a single-host `fleet-reboot.yml` finish by queueing Zabbix "Execute now" for the `os.update.*` items on the hosts they touched, so the Patch / Update Status dashboard is current at once (never fails the run; `-e os_update_zabbix_refresh=false` / `-e reboot_zabbix_refresh=false` skip it). The three k8s nodes cannot be polled for the pending count (their agent is a pod without apt; a host timer pushes it hourly), so both playbooks also start `os-update-push.service` on them. Hand-run updates (for example k8s-worker-2) need `zabbix-execute-now.yml` and, on a k8s node, `systemctl start os-update-push.service`.
 Before a kernel or CUDA update on k8s-worker-2 run `k8s-worker-2-cuda-update.yml`: it makes the CUDA apt repo

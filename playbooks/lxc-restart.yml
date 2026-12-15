@@ -1,0 +1,122 @@
+---
+# Restart one LXC container through its Proxmox host (pct reboot), for the cases fleet-reboot.yml refuses:
+# a container shares its host's kernel, so a kernel update never needs this, but an updated dbus, systemd or
+# libc leaves the guest with a reboot-required flag until the container itself restarts.
+#
+# Usage (dry run is the default through the wrappers):
+#   scripts/ansible-on-cockpit.sh playbook playbooks/lxc-restart.yml -e lxc_restart_host=pdm.home.lan
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/lxc-restart.yml -e lxc_restart_host=pdm.home.lan -e lxc_restart_go=true
+#
+# lxc_restart_host is one inventory host that has pve_kind=lxc, pve_hypervisor and pve_vmid. The run:
+#   1. refuses cockpit (this control node): restarting it would kill the run that is restarting it. Run
+#      `pct reboot <vmid>` on its hypervisor by hand instead (the refusal message names both);
+#   2. requires the container to be running now (a stopped one is a different job);
+#   3. needs -e lxc_restart_go=true on a real run, so a dry run can never restart anything;
+#   4. runs `pct reboot` on the hypervisor, waits for the container to answer over SSH again, and reports
+#      whether the reboot-required flag is gone;
+#   5. asks Zabbix to poll the os.update items now (never fails the run), so the dashboard is current.
+#
+# One container per run. Nothing is installed or changed inside the container.
+
+- name: Restart one LXC container
+  hosts: "{{ lxc_restart_host | default('') }}"
+  gather_facts: false
+  become: false
+  serial: 1
+  tasks:
+    - name: Check the host is an LXC container this run can restart
+      ansible.builtin.assert:
+        that:
+          - pve_kind is defined
+          - pve_kind == 'lxc'
+          - pve_hypervisor is defined
+          - pve_vmid is defined
+          - inventory_hostname != 'cockpit.home.lan'
+        fail_msg: >-
+          {{ inventory_hostname }} cannot be restarted by this playbook: it needs pve_kind=lxc, pve_hypervisor
+          and pve_vmid in inventory.ini, and cockpit is refused because it is the control node running this
+          play. For cockpit, run `sudo pct reboot {{ pve_vmid | default('<vmid>') }}` on
+          {{ pve_hypervisor | default('its Proxmox host') }} by hand.
+
+    - name: Read the container state
+      ansible.builtin.command:
+        argv: [pct, status, "{{ pve_vmid }}"]
+      delegate_to: "{{ pve_hypervisor }}"
+      become: true
+      register: lxc_status
+      changed_when: false
+      check_mode: false
+
+    - name: Require a running container
+      ansible.builtin.assert:
+        that: "'status: running' in lxc_status.stdout"
+        fail_msg: "{{ inventory_hostname }} (CT {{ pve_vmid }}) is not running ({{ lxc_status.stdout | trim }}); nothing to restart."
+
+    - name: Read whether the reboot-required flag is set now
+      ansible.builtin.shell:
+        cmd: test -f /var/run/reboot-required && cat /var/run/reboot-required.pkgs 2>/dev/null | sort -u | tr '\n' ' ' || echo none
+      register: lxc_flag_before
+      changed_when: false
+      check_mode: false
+
+    - name: Say what will happen
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'DRY RUN: would restart' if ansible_check_mode else 'Restarting' }} {{ inventory_hostname }}
+          (CT {{ pve_vmid }} on {{ pve_hypervisor }}). Reboot-required packages now: {{ lxc_flag_before.stdout | trim }}.
+
+    - name: Require the go-ahead
+      ansible.builtin.assert:
+        that: lxc_restart_go | default(false) | bool
+        fail_msg: "Add -e lxc_restart_go=true to restart {{ inventory_hostname }}."
+      when: not ansible_check_mode
+
+    - name: Restart the container
+      ansible.builtin.command:
+        argv: [pct, reboot, "{{ pve_vmid }}"]
+      delegate_to: "{{ pve_hypervisor }}"
+      become: true
+      changed_when: true
+
+    - name: Wait for the container to come back
+      ansible.builtin.wait_for_connection:
+        delay: 15
+        timeout: 240
+      when: not ansible_check_mode
+
+    - name: Read whether the reboot-required flag is gone
+      ansible.builtin.shell:
+        cmd: test -f /var/run/reboot-required && echo STILL-SET || echo cleared
+      register: lxc_flag_after
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: back up, reboot-required flag {{ lxc_flag_after.stdout | trim }}."
+      when: not ansible_check_mode
+
+# Last step: ask Zabbix to poll the os.update items on the restarted container so the Patch / Update
+# Status dashboard is fresh now. It never fails the run.
+- name: Refresh the Zabbix patch dashboard
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    zbx_key_prefix: os.update
+    zbx_pollable_types: [0, 3, 5, 10, 12, 13, 14, 15, 16, 17, 19, 21]
+    zbx_hosts: ["{{ lxc_restart_host | default('') }}"]
+  tasks:
+    - name: Queue "Execute now" for the restarted container
+      when: lxc_restart_host is defined
+      block:
+        - name: Queue the polls
+          ansible.builtin.include_tasks: tasks/zabbix-execute-now.yml
+      rescue:
+        - name: Zabbix refresh failed, the dashboard will update at its next poll
+          ansible.builtin.debug:
+            msg: "Could not queue the Zabbix polls (the restart itself succeeded): {{ ansible_failed_result.msg | default('unknown error') }}"
