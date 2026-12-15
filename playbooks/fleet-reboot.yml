@@ -26,7 +26,11 @@
 #                      guests that go down with it. A hypervisor hosting exactly one Kubernetes worker
 #                      (pve-ai: k8s-worker-2) drains that guest first, stops YugabyteDB if it is on it, and
 #                      after the reboot waits for the node, uncordons it and starts YugabyteDB again. One
-#                      hosting the control plane or several nodes (pve) is refused: do those by hand.
+#                      hosting several nodes and the control plane (pve: k8s-master + k8s-worker) drains
+#                      the workers first, the control plane last, and after the reboot restores the control
+#                      plane first; it needs -e reboot_allow_control_plane=true, checked before anything is
+#                      drained. Every workload then runs on the nodes left up (pve: k8s-worker-2), so check
+#                      its memory first.
 #                      The pinned boot kernel is compared with the
 #                      newest installed one, because a pin makes the reboot land on the OLD kernel.
 #                      Hosting cockpit (pve-router): needs -e reboot_allow_control_node=true; the run
@@ -105,6 +109,11 @@
     reboot_pve_k8s_guests: >-
       {{ groups['k8s'] | default([]) | map('extract', hostvars) | selectattr('pve_hypervisor', 'defined')
          | selectattr('pve_hypervisor', 'equalto', inventory_hostname) | map(attribute='inventory_hostname') | list }}
+    # The order to drain a hypervisor's Kubernetes guests: workers first, the control plane last (its API
+    # is needed by every kubectl call). They are restored in the reverse order, control plane first.
+    reboot_pve_k8s_drain_order: >-
+      {{ (reboot_pve_k8s_guests | reject('equalto', reboot_control_plane) | list)
+         + ([reboot_control_plane] if reboot_control_plane in reboot_pve_k8s_guests else []) }}
     # Zabbix maintenance window (tasks/zabbix-maintenance.yml). A hypervisor's guests go down with it, so
     # they are in the window too; Zabbix host names are the inventory names.
     reboot_zbx_maint: "{{ reboot_zabbix_maintenance | default(true) | bool }}"
@@ -278,26 +287,31 @@
       vars:
         k8s_node: "{{ inventory_hostname }}"
 
-    # A hypervisor takes its Kubernetes guests down with it, so drain the guest first (this is what is
-    # done by hand otherwise). Only the simple case is automated: exactly one worker guest. A host with
-    # the control plane or several nodes (pve) needs a plan of its own.
-    - name: Kubernetes guest of this hypervisor, drain it first
+    # A hypervisor takes its Kubernetes guests down with it, so drain them first, workers before the
+    # control plane (this is what is done by hand otherwise). With the control plane among them the API
+    # goes down with the host, so it needs the same -e reboot_allow_control_plane=true as rebooting
+    # k8s-master itself; that is checked up front, before anything is cordoned. With several guests every
+    # workload they run lands on the nodes left up (pve: k8s-worker-2 only), so check its memory first.
+    - name: Kubernetes guests of this hypervisor, drain them first
       when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and not (reboot_verify_only | default(false) | bool)
       block:
-        - name: Only one worker guest is automated
+        - name: The control plane needs its own go-ahead before anything is drained
           ansible.builtin.assert:
-            that:
-              - reboot_pve_k8s_guests | length == 1
-              - reboot_pve_k8s_guests[0] != reboot_control_plane
+            that: reboot_control_plane not in reboot_pve_k8s_guests or (reboot_allow_control_plane | default(false) | bool)
             fail_msg: >-
-              {{ inventory_hostname }} hosts the Kubernetes node(s) {{ reboot_pve_k8s_guests | join(', ') }}. Draining
-              several nodes, or the control plane, with their hypervisor is not automated: stop the workloads
-              (YugabyteDB: scale it to 0), drain each node and reboot by hand.
+              {{ inventory_hostname }} hosts the control-plane node {{ reboot_control_plane }}: the Kubernetes API
+              is down while it reboots. Pass -e reboot_allow_control_plane=true (nothing has been drained yet).
 
-        - name: Drain the guest
+        - name: Drain the guests, workers first
           ansible.builtin.include_tasks: tasks/fleet-k8s-drain.yml
           vars:
-            k8s_node: "{{ reboot_pve_k8s_guests[0] }}"
+            k8s_node: "{{ reboot_g }}"
+            # a node cordoned by the previous iteration is Ready,SchedulingDisabled: skip the all-Ready check
+            k8s_skip_ready_check: "{{ reboot_gi > 0 }}"
+          loop: "{{ reboot_pve_k8s_drain_order }}"
+          loop_control:
+            loop_var: reboot_g
+            index_var: reboot_gi
 
 
     # ---------------------------------------------------------------- the reboot
@@ -423,13 +437,20 @@
             reboot_is_k8s | bool and not ansible_check_mode and not (reboot_verify_only | default(false) | bool)
           # lint-check-mode: ignore (guarded by when: not ansible_check_mode)
 
-        - name: Kubernetes guest of this hypervisor, bring it back
-          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length == 1 and not (reboot_verify_only | default(false) | bool)
+        # Control plane first (every kubectl call goes through it), then the workers. YugabyteDB is started and
+        # the Longhorn health wait runs only after the LAST node is uncordoned: earlier, a node is still down.
+        - name: Kubernetes guests of this hypervisor, bring them back
+          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and not (reboot_verify_only | default(false) | bool)
           ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
           vars:
-            k8s_node: "{{ reboot_pve_k8s_guests[0] }}"
+            k8s_node: "{{ reboot_g }}"
+            k8s_last_node: "{{ reboot_gi == (reboot_pve_k8s_drain_order | length) - 1 }}"
             # the guest boots with hot-plugged memory and RKE2 waits for it: allow about 20 minutes
             k8s_ready_retries: 80
+          loop: "{{ reboot_pve_k8s_drain_order | reverse | list }}"
+          loop_control:
+            loop_var: reboot_g
+            index_var: reboot_gi
 
         - name: Shorten the Zabbix maintenance window now the host is back and checked
           ansible.builtin.include_tasks: tasks/zabbix-maintenance.yml

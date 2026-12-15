@@ -18,6 +18,8 @@
   changed_when: false
   check_mode: false
   failed_when: reboot_notready.stdout | trim | length > 0
+  # k8s_skip_ready_check: a hypervisor draining several guests in turn; the earlier ones are cordoned on purpose
+  when: not (k8s_skip_ready_check | default(false) | bool)
 
 - name: Every Longhorn volume must be healthy (a degraded one would lose a replica)
   ansible.builtin.shell: >-

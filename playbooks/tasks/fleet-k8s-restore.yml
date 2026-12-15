@@ -33,8 +33,10 @@
   delegate_to: "{{ reboot_control_plane }}"
   changed_when: true
 
+# k8s_last_node (default true): a hypervisor restoring several guests passes false for all but the last, so
+# YugabyteDB is started and the Longhorn health wait runs only once every node is back and uncordoned.
 - name: Start YugabyteDB again (yb-master, then yb-tserver)
-  when: reboot_yb_replicas is defined and not ansible_check_mode
+  when: reboot_yb_replicas is defined and not ansible_check_mode and (k8s_last_node | default(true) | bool)
   block:
     - name: Scale back up
       ansible.builtin.command: >-
@@ -67,3 +69,4 @@
   delay: 20
   changed_when: false
   check_mode: false
+  when: k8s_last_node | default(true) | bool
