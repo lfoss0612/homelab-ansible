@@ -20,11 +20,12 @@ main() {
   # smartd self-test schedules
   [ -f /etc/smartd.conf ] && grep -vE '^[[:space:]]*(#|$)' /etc/smartd.conf | grep -oE '(^/[^ ]+|-s [^ ]+)' | paste -sd" " - | sed 's/^/smartd: /'
 
-  # Proxmox VE: vzdump and other cluster jobs, replication
+  # Proxmox VE: vzdump and other cluster jobs, replication. Print the whole value: a schedule
+  # such as "sun 01:00" has a space in it, and $2 alone dropped the time (fixed 2026-12-15).
   if [ -f /etc/pve/jobs.cfg ]; then
-    awk '/^[a-z]+: /{id=$0} /^[[:space:]]+(schedule|enabled|storage|node) /{print "pve-job " id " " $1 "=" $2}' /etc/pve/jobs.cfg
+    awk '/^[a-z]+: /{id=$0} /^[[:space:]]+(schedule|enabled|storage|node) /{k=$1; sub(/^[[:space:]]*[a-z-]+[[:space:]]+/, ""); print "pve-job " id " " k "=" $0}' /etc/pve/jobs.cfg
   fi
-  [ -f /etc/pve/replication.cfg ] && awk '/^[a-z]+: /{id=$0} /^[[:space:]]+schedule /{print "pve-replication " id " schedule=" $2}' /etc/pve/replication.cfg
+  [ -f /etc/pve/replication.cfg ] && awk '/^[a-z]+: /{id=$0} /^[[:space:]]+schedule /{sub(/^[[:space:]]*schedule[[:space:]]+/, ""); print "pve-replication " id " schedule=" $0}' /etc/pve/replication.cfg
   [ -f /etc/pve/vzdump.cron ] && grep -vE '^[[:space:]]*(#|$)|^[A-Z_]+=' /etc/pve/vzdump.cron | sed 's/^/pve-vzdump-cron: /'
 
   # Proxmox Backup Server: datastore GC/prune/verify schedules and the job configs
