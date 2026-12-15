@@ -35,18 +35,26 @@
 
 # k8s_last_node (default true): a hypervisor restoring several guests passes false for all but the last, so
 # YugabyteDB is started and the Longhorn health wait runs only once every node is back and uncordoned.
+# In a -e reboot_verify_only=true run (the second half of a detached reboot) the replica counts from the drain
+# are gone: scale to 1 each, but only a StatefulSet that is at 0 (--current-replicas=0), so a running
+# YugabyteDB is left alone.
 - name: Start YugabyteDB again (yb-master, then yb-tserver)
-  when: reboot_yb_replicas is defined and not ansible_check_mode and (k8s_last_node | default(true) | bool)
+  when: >-
+    (reboot_yb_replicas is defined or (reboot_verify_only | default(false) | bool))
+    and not ansible_check_mode and (k8s_last_node | default(true) | bool)
   block:
     - name: Scale back up
       ansible.builtin.command: >-
         {{ reboot_kubectl }} -n yugabytedb scale sts/{{ item.name }} --replicas={{ item.replicas }}
+        {{ '' if reboot_yb_replicas is defined else '--current-replicas=0' }}
       environment: "{{ reboot_kubectl_env }}"
       delegate_to: "{{ reboot_control_plane }}"
       loop:
-        - {name: yb-master, replicas: "{{ reboot_yb_replicas.master }}"}
-        - {name: yb-tserver, replicas: "{{ reboot_yb_replicas.tserver }}"}
-      changed_when: true
+        - {name: yb-master, replicas: "{{ reboot_yb_replicas.master if reboot_yb_replicas is defined else 1 }}"}
+        - {name: yb-tserver, replicas: "{{ reboot_yb_replicas.tserver if reboot_yb_replicas is defined else 1 }}"}
+      register: reboot_yb_scale_out
+      changed_when: reboot_yb_scale_out.rc == 0
+      failed_when: reboot_yb_scale_out.rc != 0 and 'Expected replicas' not in reboot_yb_scale_out.stderr
 
     - name: Wait until both are rolled out and Ready
       ansible.builtin.command: >-

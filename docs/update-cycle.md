@@ -50,9 +50,11 @@ Longhorn detach, Ready, uncordon), Proxmox (quorum survives, boot pin versus new
 running tasks), omv (no NFS clients), dkms built for the kernel that will boot. Order: guests, workers,
 control plane, PBS, then the hypervisors, pve-router last.
 A hypervisor that hosts the control plane plus a worker (pve: k8s-master + k8s-worker) is rebooted with
-`-e reboot_host=pve.home.lan -e reboot_allow_control_plane=true -e reboot_go=true`: the run drains the worker,
-then the control plane (YugabyteDB stopped first), reboots, then restores the control plane, the worker, and
-YugabyteDB, in that order. All their workloads land on k8s-worker-2 meanwhile, so check its memory first.
+`-e reboot_host=pve.home.lan -e reboot_allow_control_plane=true -e reboot_detach=true -e reboot_go=true`: the run
+drains the worker, then the control plane (YugabyteDB stopped first), schedules the reboot on pve and ends (it
+would be cut off with the desktop anyway). Once pve is back, run the same command with
+`-e reboot_verify_only=true` instead of `-e reboot_go=true`: it checks the host and restores the control plane,
+the worker, and YugabyteDB, in that order. All their workloads land on k8s-worker-2 meanwhile, so check its memory first.
 LXC containers (pdm, cockpit) are refused by `fleet-reboot.yml`: they share the host's kernel, so only a
 dbus/systemd/libc update leaves them with a reboot-required flag. Clear it with
 `playbooks/lxc-restart.yml -e lxc_restart_host=<ct> [-e lxc_restart_go=true]` (`pct reboot` through the

@@ -30,7 +30,10 @@
 #                      the workers first, the control plane last, and after the reboot restores the control
 #                      plane first; it needs -e reboot_allow_control_plane=true, checked before anything is
 #                      drained. Every workload then runs on the nodes left up (pve: k8s-worker-2), so check
-#                      its memory first.
+#                      its memory first. With several guests it also needs -e reboot_detach=true: the
+#                      reboot is scheduled on the host and the run ends (it would be cut off with the desktop
+#                      anyway); then run -e reboot_host=<host> -e reboot_verify_only=true to check the host
+#                      and restore the control plane, the workers and YugabyteDB.
 #                      The pinned boot kernel is compared with the
 #                      newest installed one, because a pin makes the reboot land on the OLD kernel.
 #                      Hosting cockpit (pve-router): needs -e reboot_allow_control_node=true; the run
@@ -109,6 +112,11 @@
     reboot_pve_k8s_guests: >-
       {{ groups['k8s'] | default([]) | map('extract', hostvars) | selectattr('pve_hypervisor', 'defined')
          | selectattr('pve_hypervisor', 'equalto', inventory_hostname) | map(attribute='inventory_hostname') | list }}
+    # A detached reboot is scheduled ON the hypervisor and this run ends, so it cannot be killed half way when
+    # the guests it runs from (the desktop on pve) or the control node go down. Needed for the control node's
+    # hypervisor (reboot_allow_control_node) and wanted for pve (reboot_detach); the post-boot checks and the
+    # Kubernetes restore then come from a second run with -e reboot_verify_only=true.
+    reboot_detached: "{{ (reboot_allow_control_node | default(false) | bool) or (reboot_detach | default(false) | bool) }}"
     # The order to drain a hypervisor's Kubernetes guests: workers first, the control plane last (its API
     # is needed by every kubectl call). They are restored in the reverse order, control plane first.
     reboot_pve_k8s_drain_order: >-
@@ -302,6 +310,15 @@
               {{ inventory_hostname }} hosts the control-plane node {{ reboot_control_plane }}: the Kubernetes API
               is down while it reboots. Pass -e reboot_allow_control_plane=true (nothing has been drained yet).
 
+        - name: Several Kubernetes guests need a detached reboot
+          ansible.builtin.assert:
+            that: reboot_pve_k8s_guests | length < 2 or (reboot_detach | default(false) | bool)
+            fail_msg: >-
+              {{ inventory_hostname }} hosts {{ reboot_pve_k8s_guests | join(', ') }}, and usually the machine this is
+              run from. A run that is cut off after the drain would leave them cordoned with nobody to bring them
+              back. Pass -e reboot_detach=true: the reboot is then scheduled on the host, this run ends, and you run
+              -e reboot_verify_only=true afterwards to restore the cluster (nothing has been drained yet).
+
         - name: Drain the guests, workers first
           ansible.builtin.include_tasks: tasks/fleet-k8s-drain.yml
           vars:
@@ -344,13 +361,13 @@
           changed_when: true
           when: >-
             not (reboot_verify_only | default(false) | bool)
-            and reboot_is_pve | bool and (reboot_allow_control_node | default(false) | bool)
+            and reboot_is_pve | bool and reboot_detached | bool
 
         - name: Stop here, this run is about to lose its connection
           ansible.builtin.meta: end_host
           when: >-
             not (reboot_verify_only | default(false) | bool)
-            and reboot_is_pve | bool and (reboot_allow_control_node | default(false) | bool)
+            and reboot_is_pve | bool and reboot_detached | bool
 
         # -e reboot_via_hypervisor=true: restart the VM through Proxmox (qm reboot = clean ACPI shutdown, then a
         # fresh QEMU start). A reboot from inside the guest keeps the old QEMU process, so pending hardware
@@ -440,7 +457,8 @@
         # Control plane first (every kubectl call goes through it), then the workers. YugabyteDB is started and
         # the Longhorn health wait runs only after the LAST node is uncordoned: earlier, a node is still down.
         - name: Kubernetes guests of this hypervisor, bring them back
-          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and not (reboot_verify_only | default(false) | bool)
+          # also in a -e reboot_verify_only=true run: that is the second half of a detached reboot (reboot_detach)
+          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0
           ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
           vars:
             k8s_node: "{{ reboot_g }}"
