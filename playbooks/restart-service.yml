@@ -57,13 +57,22 @@
       ansible.builtin.set_fact:
         restart_before: "{{ ansible_facts.services[restart_service_name ~ '.service'] }}"
 
+    - name: Read the unit's start time before
+      # service_facts never sets state_since for a systemd unit (it's a sysvinit/upstart-only
+      # field), so that key is always absent and the report used to print "since unknown"
+      # unconditionally. Ask systemd directly instead.
+      ansible.builtin.command:
+        argv: [systemctl, show, "{{ restart_service_name }}.service", "--property=ActiveEnterTimestamp", "--value"]
+      register: restart_since_before
+      changed_when: false
+      check_mode: false
+
     - name: Report what would happen
       ansible.builtin.debug:
         msg: >-
           {{ 'DRY RUN: would restart' if ansible_check_mode else 'Restarting' }}
           {{ restart_service_name }} on {{ inventory_hostname }}
-          (currently {{ restart_before.state }}{{ ', since ' ~ restart_before.state_since
-             if restart_before.state_since is defined else '' }}).
+          (currently {{ restart_before.state }}, since {{ restart_since_before.stdout | trim | default('unknown', true) }}).
 
     - name: Require the go-ahead
       ansible.builtin.assert:
@@ -82,10 +91,18 @@
       ansible.builtin.service_facts:
       when: not ansible_check_mode
 
+    - name: Read the unit's start time after
+      ansible.builtin.command:
+        argv: [systemctl, show, "{{ restart_service_name }}.service", "--property=ActiveEnterTimestamp", "--value"]
+      register: restart_since_after
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
     - name: Report the result
       ansible.builtin.debug:
         msg: >-
           {{ restart_service_name }} on {{ inventory_hostname }}: now
           {{ ansible_facts.services[restart_service_name ~ '.service'].state }}, since
-          {{ ansible_facts.services[restart_service_name ~ '.service'].state_since | default('unknown') }}.
+          {{ restart_since_after.stdout | trim | default('unknown', true) }}.
       when: not ansible_check_mode
