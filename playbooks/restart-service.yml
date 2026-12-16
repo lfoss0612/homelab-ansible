@@ -1,0 +1,91 @@
+---
+# Restart one systemd service across one or more hosts, from a fixed allow-list of known-safe
+# unit names -- never a free-form string. A generic "restart any service" playbook would let a
+# single -e turn into a denial-of-service or a security bypass (restarting sshd, crowdsec, cron,
+# containerd, ...), which the wrapper's extra-var allow list otherwise exists to prevent. This
+# stays inside that model: the name must already be in restart_allowed_services below, and adding
+# one is its own small, reviewable PR, same as any other new -e switch.
+#
+# Usage (dry run is the default through the wrappers; it reports per host but restarts nothing):
+#   scripts/ansible-on-cockpit.sh playbook playbooks/restart-service.yml \
+#     -e restart_service_name=openclaw-node -e restart_hosts=k8s-master.home.lan
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/restart-service.yml \
+#     -e restart_service_name=openclaw-node -e restart_hosts=k8s-master.home.lan -e restart_confirm=true
+#
+# restart_hosts is a normal Ansible pattern (comma-separated, colon-excluded, etc. -- same syntax
+# as --limit). Default excludes api_managed (no transport) and cockpit (restarting cockpit's own
+# services from a run executing on cockpit can kill the run mid-way; do that one by hand).
+#
+# A host that doesn't have the named unit is skipped, not failed -- restart_service_name is one
+# name shared across host shapes (e.g. openclaw-node exists only on node hosts, openclaw-gateway
+# only on the gateway), so targeting a mixed pattern is normal, not a mistake.
+#
+# Reports before/after ActiveState and the unit's start time, so a run that "restarted" a service
+# already mid-restart by something else is visible, not just assumed to have worked.
+
+- name: Restart an allow-listed systemd service
+  hosts: "{{ restart_hosts | default('all:!api_managed:!cockpit.home.lan') }}"
+  become: true
+  vars:
+    # New entries: committed-unit name only, one PR, with a one-line reason here.
+    restart_allowed_services:
+      - openclaw-node      # node role's own unit; covers playbooks/update-openclaw.yml's known gap
+                            # where a no-op install skips the restart (2026-12-16, k8s-master).
+      - openclaw-gateway    # gateway role's own unit.
+      - zabbix-agent2       # Zabbix agent; package upgrades don't always restart it on their own.
+
+  tasks:
+    - name: Validate the request
+      ansible.builtin.assert:
+        that:
+          - restart_service_name is defined
+          - restart_service_name in restart_allowed_services
+        fail_msg: >-
+          Give -e restart_service_name=<one of {{ restart_allowed_services | join(', ') }}>.
+          A new name needs a PR adding it to restart_allowed_services in this playbook.
+        quiet: true
+      run_once: true
+
+    - name: Check whether this host has the unit
+      ansible.builtin.service_facts:
+
+    - name: Skip hosts without the unit
+      ansible.builtin.meta: end_host
+      when: (restart_service_name ~ '.service') not in ansible_facts.services
+
+    - name: Read state before
+      ansible.builtin.set_fact:
+        restart_before: "{{ ansible_facts.services[restart_service_name ~ '.service'] }}"
+
+    - name: Report what would happen
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'DRY RUN: would restart' if ansible_check_mode else 'Restarting' }}
+          {{ restart_service_name }} on {{ inventory_hostname }}
+          (currently {{ restart_before.state }}{{ ', since ' ~ restart_before.state_since
+             if restart_before.state_since is defined else '' }}).
+
+    - name: Require the go-ahead
+      ansible.builtin.assert:
+        that: restart_confirm | default(false) | bool
+        fail_msg: "Add -e restart_confirm=true to actually restart {{ restart_service_name }} on {{ inventory_hostname }}."
+      when: not ansible_check_mode
+
+    - name: Restart the service
+      ansible.builtin.systemd:
+        name: "{{ restart_service_name }}"
+        state: restarted
+      when: not ansible_check_mode
+      register: restart_result
+
+    - name: Re-check state after
+      ansible.builtin.service_facts:
+      when: not ansible_check_mode
+
+    - name: Report the result
+      ansible.builtin.debug:
+        msg: >-
+          {{ restart_service_name }} on {{ inventory_hostname }}: now
+          {{ ansible_facts.services[restart_service_name ~ '.service'].state }}, since
+          {{ ansible_facts.services[restart_service_name ~ '.service'].state_since | default('unknown') }}.
+      when: not ansible_check_mode
