@@ -23,6 +23,9 @@
 # Params (both optional, defaulted here):
 #   opnsense_backup_dir    default /var/backups/opnsense
 #   opnsense_backup_keep   default 14
+#   opnsense_backup_api_key / opnsense_backup_api_secret
+#                          default opnsense_api_key / opnsense_api_secret; a
+#                          caller with its own credential passes it here
 
 - name: Set backup defaults
   ansible.builtin.set_fact:
@@ -60,8 +63,8 @@
   ansible.builtin.uri:
     url: "{{ opnsense_api_base }}/core/backup/download/this"
     method: GET
-    url_username: "{{ opnsense_api_key }}"
-    url_password: "{{ opnsense_api_secret }}"
+    url_username: "{{ opnsense_backup_api_key | default(opnsense_api_key) }}"
+    url_password: "{{ opnsense_backup_api_secret | default(opnsense_api_secret) }}"
     force_basic_auth: true
     validate_certs: true
     ca_path: "{{ opnsense_api_ca_file }}"
