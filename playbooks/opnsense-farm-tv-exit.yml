@@ -22,11 +22,13 @@
 # it on, as the router's tunnel address 10.10.2.2.
 #
 # GATES (both required to write; otherwise the play only reports):
-#   - opnsense_firewall_api_key/_secret filled in group_vars/network_appliances.yml.
-#     By Lester's choice (2026-12-12) this is the opnsense MCP server's API key,
-#     which already has write access; it needs Backups plus Firewall automation
-#     (Filter, Source NAT) privileges. It is kept in its own variables so the
-#     Unbound play, which uses opnsense_api_key, never picks it up.
+#   - /etc/ansible/secrets/opnsense-firewall.yml on cockpit: an ansible-vault
+#     encrypted vars file (root:ansible 0640) holding opnsense_firewall_api_key
+#     and opnsense_firewall_api_secret. It is deliberately NOT in this repo:
+#     no secrets in GitHub, not even encrypted (Lester, 2026-12-15). By his
+#     choice (2026-12-12) the key is the opnsense MCP server's API key; it needs
+#     Backups plus Firewall automation (Filter, Source NAT) privileges. Its own
+#     variable names keep the Unbound play from ever picking it up.
 #   - -e confirm_opnsense_firewall=true on the command line, every run.
 #     Deliberately not confirm_opnsense_write, which means "router DNS".
 #
@@ -41,6 +43,7 @@
   gather_facts: true
 
   vars:
+    farm_tv_secrets_file: /etc/ansible/secrets/opnsense-firewall.yml
     farm_tv_sources:
       - 192.168.8.117/32   # the TV, reserved on the GL.iNet
       - 10.10.2.2/32       # the GL.iNet's tunnel address, if it masquerades
@@ -57,15 +60,27 @@
       timeout: 60
 
   tasks:
+    - name: Look for the firewall credential file on the control node
+      ansible.builtin.stat:
+        path: "{{ farm_tv_secrets_file }}"
+      register: farm_tv_secrets_stat
+      check_mode: false
+
+    - name: Load the firewall credential (vault-encrypted, outside the repo)
+      ansible.builtin.include_vars:
+        file: "{{ farm_tv_secrets_file }}"
+      no_log: true
+      when: farm_tv_secrets_stat.stat.exists
+
     - name: Assert API credentials are present
       ansible.builtin.assert:
         that:
           - opnsense_firewall_api_key | default('') | length > 0
           - opnsense_firewall_api_secret | default('') | length > 0
         fail_msg: >-
-          opnsense_firewall_api_key/_secret are empty in
-          group_vars/network_appliances.yml. See the comment there for the
-          one-line encrypt_string command. Nothing was changed.
+          opnsense_firewall_api_key/_secret were not found. Create
+          {{ farm_tv_secrets_file }} on the control node (vault-encrypted,
+          root:ansible 0640); see the header of this playbook. Nothing was changed.
         quiet: true
 
     - name: Read existing automation filter rules
