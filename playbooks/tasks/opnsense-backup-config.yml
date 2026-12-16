@@ -44,6 +44,10 @@
     group: root
     mode: "0700"
   become: true
+  # group_vars/network_appliances.yml sets ansible_become: false, and a
+  # variable beats this keyword; re-enable it for this local root step only.
+  vars:
+    ansible_become: true
 
 - name: Set the backup destination path
   ansible.builtin.set_fact:
@@ -75,6 +79,10 @@
     timeout: 60
   register: opnsense_backup_result
   become: true
+  # group_vars/network_appliances.yml sets ansible_become: false, and a
+  # variable beats this keyword; re-enable it for this local root step only.
+  vars:
+    ansible_become: true
   no_log: true
   failed_when: false
   when: not ansible_check_mode
@@ -84,12 +92,20 @@
     path: "{{ opnsense_backup_path }}"
   register: opnsense_backup_stat
   become: true
+  # group_vars/network_appliances.yml sets ansible_become: false, and a
+  # variable beats this keyword; re-enable it for this local root step only.
+  vars:
+    ansible_become: true
   when: not ansible_check_mode
 
 - name: Read the head of the downloaded backup
   ansible.builtin.command: "head -c 4096 {{ opnsense_backup_path }}"
   register: opnsense_backup_head
   become: true
+  # group_vars/network_appliances.yml sets ansible_become: false, and a
+  # variable beats this keyword; re-enable it for this local root step only.
+  vars:
+    ansible_become: true
   changed_when: false
   check_mode: false
   failed_when: false
@@ -126,6 +142,10 @@
     patterns: "config-*.xml"
   register: opnsense_backup_existing
   become: true
+  # group_vars/network_appliances.yml sets ansible_become: false, and a
+  # variable beats this keyword; re-enable it for this local root step only.
+  vars:
+    ansible_become: true
   changed_when: false
 
 - name: Prune backups beyond the retention limit
@@ -133,6 +153,10 @@
     path: "{{ item.path }}"
     state: absent
   become: true
+  # group_vars/network_appliances.yml sets ansible_become: false, and a
+  # variable beats this keyword; re-enable it for this local root step only.
+  vars:
+    ansible_become: true
   loop: >-
     {{ (opnsense_backup_existing.files
         | sort(attribute='mtime', reverse=true))[opnsense_backup_keep | int:] }}
