@@ -120,11 +120,32 @@
           Outbound NAT rules to add on {{ farm_tv_nat_interface }}: {{ farm_tv_nat_missing }}.
           {{ '' if farm_tv_write else 'Not writing: pass -e confirm_opnsense_firewall=true.' }}
 
+    # The backup uses this play's own key, not opnsense_api_key (the Unbound
+    # play's, which may be empty), so the key needs the Backups privilege too.
     - name: Back up the OPNsense config before writing
       ansible.builtin.include_tasks: tasks/opnsense-backup-config.yml
+      vars:
+        opnsense_backup_api_key: "{{ opnsense_firewall_api_key }}"
+        opnsense_backup_api_secret: "{{ opnsense_firewall_api_secret }}"
       when:
         - farm_tv_write | bool
         - (farm_tv_filter_missing + farm_tv_nat_missing) | length > 0
+
+    # Without this a failed backup would make every write skip and the run
+    # would still finish green, looking like success.
+    - name: Fail if there is no backup to roll back to
+      ansible.builtin.assert:
+        that:
+          - opnsense_backup_ok | default(false) | bool
+        fail_msg: >-
+          The pre-write config.xml backup did not validate, so nothing was
+          written. Check that the firewall API key has the
+          "System: Configuration: Backups" privilege, then re-run.
+        quiet: true
+      when:
+        - farm_tv_write | bool
+        - (farm_tv_filter_missing + farm_tv_nat_missing) | length > 0
+        - not ansible_check_mode
 
     - name: Add pass rule farm TV -> any
       ansible.builtin.uri:
