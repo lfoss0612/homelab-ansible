@@ -5,13 +5,17 @@
 # prints a warning and the reboot goes on (an alert is a lesser harm than a host left drained).
 #
 # zbx_maint_action:
-#   start    delete any leftover window of the same name, create a new one for zbx_maint_hosts, lasting
-#            zbx_maint_duration seconds, and wait (up to ~90 s) for the server to put the host in it.
+#   start    create the window for zbx_maint_hosts, lasting zbx_maint_duration seconds, or rewrite the one
+#            an earlier run of the same host left behind (names are unique, so it is reused), and wait (up to ~90 s) for the server to put the host in it.
 #            The server only re-reads maintenance once a minute, which is why the wait matters.
-#   shorten  the reboot went fine: end the window zbx_maint_tail seconds from now instead of deleting it.
-#            "<host> has been restarted" stays a problem for the first 10 minutes of uptime; deleting the
+#   shorten  the reboot went fine: end the window zbx_maint_tail seconds from now, not at once.
+#            "<host> has been restarted" stays a problem for the first 10 minutes of uptime; ending the
 #            window while it is still open would un-suppress it and send the very alert this avoids.
-#   remove   the run failed: delete the window, so whatever is wrong now alerts normally.
+#   remove   the run failed: end the window now, so whatever is wrong alerts normally.
+# Nothing is ever deleted (the token has no *.delete methods, by policy): each host keeps one expired
+# "fleet-reboot <host>" window under Data collection > Maintenance, reused by its next reboot.
+# shorten and remove only touch a window that is still active, so a leftover from an earlier run whose
+# start failed is never brought back to life.
 #
 # Type "with data collection": items keep collecting and problems are still raised, only suppressed.
 # Notifications stop because the action's "Pause operations for suppressed problems" is on (the 7.x default).
@@ -19,8 +23,7 @@
 # Needs from the caller: zabbix_url, zabbix_api_token, zbx_maint_name, zbx_maint_hosts (Zabbix host
 # names), and for start zbx_maint_duration, for shorten zbx_maint_tail. Optional zbx_maint_search: substrings
 # of Zabbix host names to add (any match), for hosts the inventory does not know by name.
-# The token's role (ansible-admin) must allow maintenance.get, maintenance.create, maintenance.update
-# and maintenance.delete. no_log on every call: an error message can carry the Authorization header.
+# The token's user role (ansible-api) must allow maintenance.get, maintenance.create and maintenance.update. no_log on every call: an error message can carry the Authorization header.
 - name: Zabbix maintenance ({{ zbx_maint_action }})
   delegate_to: localhost
   become: false
@@ -43,27 +46,13 @@
       no_log: true
       failed_when: zbx_maint_existing.json is not defined or zbx_maint_existing.json.error is defined
 
-    - name: Existing window ids
+    - name: Existing window, and whether it is still active
       ansible.builtin.set_fact:
+        zbx_maint_now: "{{ now().timestamp() | int }}"
         zbx_maint_ids: "{{ zbx_maint_existing.json.result | map(attribute='maintenanceid') | list }}"
-
-    # ------------------------------------------------------------ remove (and start: clear a leftover)
-    - name: Delete the window{{ ' left by an earlier run' if zbx_maint_action == 'start' else '' }}
-      ansible.builtin.uri:
-        url: "{{ zabbix_url }}/api_jsonrpc.php"
-        method: POST
-        body_format: json
-        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
-        body:
-          jsonrpc: "2.0"
-          method: maintenance.delete
-          params: "{{ zbx_maint_ids }}"
-          id: 2
-      register: zbx_maint_delete
-      no_log: true
-      failed_when: zbx_maint_delete.json is not defined or zbx_maint_delete.json.error is defined
-      changed_when: true
-      when: zbx_maint_action in ['start', 'remove'] and zbx_maint_ids | length > 0 and not ansible_check_mode
+        zbx_maint_live_ids: >-
+          {{ zbx_maint_existing.json.result | selectattr('active_till', 'defined')
+             | selectattr('active_till', 'gt', now().timestamp() | int | string) | map(attribute='maintenanceid') | list }}
 
     # ------------------------------------------------------------ start
     - name: Create the window
@@ -124,7 +113,7 @@
               {{ ('Not in Zabbix, so not covered: ' ~ (zbx_maint_hosts | difference(zbx_maint_found | map(attribute='host')) | join(', ')))
                  if zbx_maint_hosts | difference(zbx_maint_found | map(attribute='host')) | length > 0 else '' }}
 
-        - name: Create it
+        - name: "{{ 'Rewrite the window an earlier run left' if zbx_maint_ids | length > 0 else 'Create it' }}"
           ansible.builtin.uri:
             url: "{{ zabbix_url }}/api_jsonrpc.php"
             method: POST
@@ -132,10 +121,14 @@
             headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
             body:
               jsonrpc: "2.0"
-              method: maintenance.create
-              params:
-                name: "{{ zbx_maint_name }}"
-                description: "Planned reboot by homelab-ansible playbooks/fleet-reboot.yml. Shortened or deleted by the same run."
+              method: "{{ 'maintenance.update' if zbx_maint_ids | length > 0 else 'maintenance.create' }}"
+              params: >-
+                {{ ({'maintenanceid': zbx_maint_ids[0]} if zbx_maint_ids | length > 0 else {'name': zbx_maint_name})
+                   | combine(zbx_maint_params) }}
+              id: 4
+          vars:
+            zbx_maint_params:
+                description: "Planned reboot by homelab-ansible playbooks/fleet-reboot.yml, which shortens or ends it. Reused by the next reboot of the same host."
                 maintenance_type: 0   # with data collection
                 active_since: "{{ zbx_maint_since | int }}"
                 active_till: "{{ zbx_maint_since | int + 60 + zbx_maint_duration | int }}"
@@ -147,7 +140,6 @@
                   - timeperiod_type: 0   # one time only
                     start_date: "{{ zbx_maint_since | int }}"
                     period: "{{ 60 + zbx_maint_duration | int }}"
-              id: 4
           register: zbx_maint_create
           no_log: true
           failed_when: zbx_maint_create.json is not defined or zbx_maint_create.json.error is defined
@@ -185,8 +177,10 @@
                  else 'WARNING: the server has not applied the window yet; the reboot may still page.' }}
           when: zbx_maint_found | length > 0 and not ansible_check_mode
 
-    # ------------------------------------------------------------ shorten
-    - name: End the window {{ zbx_maint_tail | default(660) }} s from now (covers the 10-minute "restarted" trigger)
+    # ------------------------------------------------------------ shorten / remove
+    - name: >-
+        {{ 'End the window ' ~ (zbx_maint_tail | default(660)) ~ ' s from now (covers the 10-minute restarted trigger)'
+           if zbx_maint_action == 'shorten' else 'End the window now' }}
       ansible.builtin.uri:
         url: "{{ zabbix_url }}/api_jsonrpc.php"
         method: POST
@@ -197,22 +191,22 @@
           method: maintenance.update
           params:
             maintenanceid: "{{ item }}"
-            active_till: "{{ now().timestamp() | int + zbx_maint_tail | default(660) | int }}"
+            active_till: "{{ zbx_maint_now | int + (zbx_maint_tail | default(660) | int if zbx_maint_action == 'shorten' else 0) }}"
           id: 6
-      loop: "{{ zbx_maint_ids }}"
+      loop: "{{ zbx_maint_live_ids }}"
       register: zbx_maint_update
       no_log: true
       failed_when: zbx_maint_update.json is not defined or zbx_maint_update.json.error is defined
       changed_when: true
-      when: zbx_maint_action == 'shorten' and not ansible_check_mode
+      when: zbx_maint_action in ['shorten', 'remove'] and not ansible_check_mode
 
   rescue:
     - name: Zabbix maintenance call failed, carrying on without it
       ansible.builtin.debug:
         msg: >-
           WARNING: could not {{ zbx_maint_action }} the Zabbix maintenance window '{{ zbx_maint_name }}'
-          ({{ [zbx_maint_existing | default({}), zbx_maint_delete | default({}), zbx_maint_hostlookup | default({}), zbx_maint_create | default({})]
+          ({{ [zbx_maint_existing | default({}), zbx_maint_hostlookup | default({}), zbx_maint_create | default({})]
               | selectattr('json', 'defined') | map(attribute='json') | selectattr('error', 'defined')
               | map(attribute='error') | map(attribute='data') | first | default('no API error text; rerun with -v') }}).
           {{ 'The reboot goes ahead and may page.' if zbx_maint_action == 'start' else 'Check Data collection > Maintenance in Zabbix.' }}
-          If it says "No permissions to call", add the maintenance.* methods to the ansible-admin user role.
+          If it says "No permissions to call", allow maintenance.get, .create and .update in the ansible-api user role.
