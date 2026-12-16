@@ -48,7 +48,7 @@
 # (the worker-2 NVIDIA trap); and after boot checks the kernel, failed units and the Zabbix agent.
 # Zabbix: just before the reboot the host (a hypervisor: with its guests) goes into a maintenance window
 # named "fleet-reboot <host>" (plus every Kubernetes host when a k8s node goes down), so the planned reboot does not page; it ends ~11 min after the checks pass,
-# or is deleted if the run fails. Needs maintenance.* on the API token's role; without it the run warns
+# or is ended at once if the run fails. Needs maintenance.get/create/update on the API token's role; without it the run warns
 # and reboots anyway. -e reboot_zabbix_maintenance=false skips it.
 
 - name: Which hosts need a reboot
@@ -343,7 +343,7 @@
     # Zabbix maintenance for the host (and, for a hypervisor, its guests) so the planned reboot does not
     # page. Created only now, after every pre-check and the go-ahead, so a refused run leaves none behind.
     # On success it is cut to zbx_maint_tail from the end of the checks (the "has been restarted"
-    # trigger stays open for 10 minutes of uptime); on failure it is deleted so the failure alerts.
+    # trigger stays open for 10 minutes of uptime); on failure it is ended at once so the failure alerts.
     # The detached control-node reboot keeps the full window; its -e reboot_verify_only=true run shortens it.
     # -e reboot_zabbix_maintenance=false skips all of it.
     - name: Put the host in Zabbix maintenance
@@ -354,7 +354,7 @@
         zbx_maint_hosts: "{{ (zbx_maint_base_hosts + zbx_maint_k8s_hosts) | unique | list }}"
       when: reboot_zbx_maint | bool and not (reboot_verify_only | default(false) | bool)
 
-    - name: Reboot and post-checks (the Zabbix window is removed if any of this fails)
+    - name: Reboot and post-checks (the Zabbix window is ended if any of this fails)
       block:
         - name: Reboot, detached because this run depends on the host (control node)
           ansible.builtin.command: systemd-run --on-active=20 --unit=fleet-reboot systemctl reboot
@@ -477,7 +477,7 @@
           when: reboot_zbx_maint | bool
 
       rescue:
-        - name: Delete the Zabbix maintenance window so the failure alerts
+        - name: End the Zabbix maintenance window now so the failure alerts
           ansible.builtin.include_tasks: tasks/zabbix-maintenance.yml
           vars:
             zbx_maint_action: remove
