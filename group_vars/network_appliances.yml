@@ -94,6 +94,12 @@ opnsense_api_ca_file: /usr/local/share/ca-certificates/home-lan-ca.crt
 opnsense_api_key: ""
 opnsense_api_secret: ""
 
+# Firewall write credential for playbooks/opnsense-farm-tv-exit.yml: NOT here.
+# Lester's rule (2026-12-15): no secrets in GitHub, not even vault-encrypted.
+# It lives only on cockpit, in /etc/ansible/secrets/opnsense-firewall.yml
+# (ansible-vault encrypted, root:ansible 0640), which that playbook loads at run
+# time. It is the opnsense MCP server's API key, by Lester's choice (2026-12-12).
+
 # A third, separate API user — `zabbix-vpn-status` — for the Zabbix HTTP agent
 # items that poll OpenVPN/WireGuard status directly (zabbix-opnsense-vpn-
 # status-monitoring.yml). Distinct from ansible-writer above and from the
