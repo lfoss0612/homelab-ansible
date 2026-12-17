@@ -10,6 +10,7 @@
 #   -e rke2_etcd_save=true             on the control plane, take a pre-<target> etcd snapshot as part of the run
 #                                      (no separate ad-hoc step; the claude-ansible wrapper has none). Dry runs skip
 #                                      the snapshot and the freshness check, which the apply then satisfies.
+#   -e rke2_yb_scale=false             do not stop YugabyteDB around the drain (default: stop it, start it after)
 #   -e rke2_force_drain=true           bypass PDBs the graceful drain could not satisfy (an outage for what they protect)
 #
 # Steps: pre-checks (target is the same or the next minor, every node Ready, a recent etcd snapshot on
@@ -49,7 +50,7 @@
     - name: Read the node's version and cluster state
       ansible.builtin.shell: >-
         {{ kubectl }} get node {{ inventory_hostname }} -o jsonpath='{.status.nodeInfo.kubeletVersion}'; echo;
-        {{ kubectl }} get nodes --no-headers | awk '$2!="Ready"{print $1" "$2}'
+        {{ kubectl }} get nodes --no-headers | awk '$2!~/^Ready/{print $1" "$2}'
       environment: "{{ kenv }}"
       delegate_to: "{{ cp }}"
       register: rk_state
@@ -118,50 +119,21 @@
       delegate_to: "{{ cp }}"
       changed_when: true
 
-    - name: Cordon
-      ansible.builtin.command: "{{ kubectl }} cordon {{ inventory_hostname }}"
-      environment: "{{ kenv }}"
-      delegate_to: "{{ cp }}"
-      changed_when: true
-
-    - name: Graceful drain
-      ansible.builtin.command: >-
-        {{ kubectl }} drain {{ inventory_hostname }} --ignore-daemonsets --delete-emptydir-data
-        --pod-selector={{ selector }} --timeout=300s
-      environment: "{{ kenv }}"
-      delegate_to: "{{ cp }}"
-      register: rk_drain
-      failed_when: false
-      changed_when: true
-
-    - name: Forced drain, only if allowed
-      ansible.builtin.command: >-
-        {{ kubectl }} drain {{ inventory_hostname }} --ignore-daemonsets --delete-emptydir-data
-        --force --disable-eviction --pod-selector={{ selector }} --timeout=300s
-      environment: "{{ kenv }}"
-      delegate_to: "{{ cp }}"
-      when: rk_drain.rc != 0 and (rke2_force_drain | default(false) | bool)
-      changed_when: true
-
-    - name: Stop if the drain failed and forcing was not allowed
-      ansible.builtin.fail:
-        msg: "Drain failed ({{ rk_drain.stderr | default('') | truncate(300) }}). Node is cordoned and labelled; undo with kubectl uncordon and unlabel, or pass -e rke2_force_drain=true."
-      when: rk_drain.rc != 0 and not (rke2_force_drain | default(false) | bool)
-
-    - name: Wait until no Longhorn volume is attached to this node
-      ansible.builtin.shell: >-
-        {{ kubectl }} get volumeattachments.longhorn.io -n longhorn-system -o json
-        | python3 -c "import json,sys;n=sys.argv[1];print(sum(1 for v in json.load(sys.stdin)['items'] if any(t.get('nodeID')==n and t.get('type')!='snapshot-controller' for t in (v['spec'].get('attachmentTickets') or {}).values())))" {{ inventory_hostname }}
-      environment: "{{ kenv }}"
-      delegate_to: "{{ cp }}"
-      register: rk_attached
-      until: rk_attached.stdout | trim == '0'
-      retries: 40
-      delay: 15
-      changed_when: false
-      check_mode: false
-      # lint-check-mode: ignore (the drain is skipped in a dry run, so waiting for detach would only time out)
-      when: not ansible_check_mode
+    # Shared with fleet-reboot.yml: cordon, stop YugabyteDB cleanly (its PDBs allow 0 disruptions, so a graceful
+    # drain of the node holding it never succeeds; 2026-12-17 on k8s-worker), graceful drain, optional forced
+    # drain, wait until no Longhorn volume is attached. YugabyteDB is started again by the restore tasks below.
+    - name: Cordon, stop YugabyteDB, drain
+      ansible.builtin.include_tasks: tasks/fleet-k8s-drain.yml
+      vars:
+        k8s_node: "{{ inventory_hostname }}"
+        k8s_skip_ready_check: true
+        reboot_control_plane: "{{ cp }}"
+        reboot_kubectl: "{{ kubectl }}"
+        reboot_kubectl_env: "{{ kenv }}"
+        reboot_drain_selector: "{{ selector }}"
+        reboot_allow_control_plane: "{{ rke2_allow_control_plane | default(false) }}"
+        reboot_force_drain: "{{ rke2_force_drain | default(false) }}"
+        reboot_yb_scale: "{{ rke2_yb_scale | default(true) }}"
 
     - name: Fetch the official RKE2 install script
       ansible.builtin.get_url:
@@ -193,21 +165,17 @@
       changed_when: false
       check_mode: false
 
-    - name: Wait for Longhorn to report the node Ready
-      ansible.builtin.shell: >-
-        {{ kubectl }} get nodes.longhorn.io -n longhorn-system {{ inventory_hostname }}
-        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
-      environment: "{{ kenv }}"
-      delegate_to: "{{ cp }}"
-      register: rk_lhr
-      until: rk_lhr.stdout == 'True'
-      retries: 40
-      delay: 15
-      changed_when: false
-      check_mode: false
+    # Waits for Longhorn on the node, uncordons, starts YugabyteDB again, waits for healthy volumes.
+    - name: Restore the node and YugabyteDB
+      ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
+      vars:
+        k8s_node: "{{ inventory_hostname }}"
+        reboot_control_plane: "{{ cp }}"
+        reboot_kubectl: "{{ kubectl }}"
+        reboot_kubectl_env: "{{ kenv }}"
 
-    - name: Uncordon and remove the label
-      ansible.builtin.shell: "{{ kubectl }} uncordon {{ inventory_hostname }} && {{ kubectl }} label node {{ inventory_hostname }} rke2-upgrade-"
+    - name: Remove the SUC label
+      ansible.builtin.command: "{{ kubectl }} label node {{ inventory_hostname }} rke2-upgrade-"
       environment: "{{ kenv }}"
       delegate_to: "{{ cp }}"
       changed_when: true
