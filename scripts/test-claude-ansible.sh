@@ -29,6 +29,7 @@ check ok   playbook playbooks/site.yml -l 'zabbix.home.lan:vscode.home.lan' --sk
 check ok   playbook playbooks/site.yml -e ansible_user=ansible
 check ok   playbook playbooks/site.yml -e snapshot_name=pre-cuda-13-5-20261206 -e reboot_go=true
 check ok   playbook playbooks/site.yml -e rke2_node=k8s-worker.home.lan -e rke2_target=v1.36.7+rke2r1 -e rke2_go=true
+check ok   playbook playbooks/site.yml -e rke2_node=k8s-master.home.lan -e rke2_target=v1.36.7+rke2r1 -e rke2_allow_control_plane=true -e rke2_etcd_save=true
 check ok   playbook playbooks/site.yml -e openclaw_version=2026.12.3 -e openclaw_approve_confirm=true -e target_host=pve.home.lan
 check ok   playbook playbooks/site.yml -e os_update_hosts=zabbix.home.lan -e confirm_protected_vmids=106,104 -e bootstrap_vmid=120
 check ok   probe versions
