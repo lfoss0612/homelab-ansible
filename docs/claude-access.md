@@ -290,6 +290,23 @@ Rotating `ansible-litellm-writer` itself is `playbooks/rotate-litellm-writer-key
 holds the plaintext so it never appears in Ansible's own console output. Run it the
 same way, from cockpit as `ansible`.
 
+## On Kubernetes (read-only kubeconfig on the desktop)
+
+Added 2026-12-16, after a k8s-worker-2 stall took LiteLLM down and no one but Lester could
+see pod placement. The `claude` account on the desktop gets `kubectl` (pinned to the
+cluster's own version) and `~/.kube/config` for the `kube-system/claude-readonly`
+ServiceAccount: the built-in `view` role plus nodes, PVs, storage classes, metrics,
+Longhorn and Argo CD status. No Secrets, no exec, no writes. It talks to the API server at
+k8s-master's IP (port 6443), never a `.home.lan` name.
+
+- The RBAC objects and token Secret are GitOps: homelab-gitops
+  `argocd/argocd/claude-readonly-rbac.yaml`. Merge and sync that first.
+- `playbooks/claude-readonly-kubeconfig.yml` reads the token on k8s-master and writes the
+  kubeconfig (dry run, then `--apply`, through the cockpit wrapper). It also writes one on
+  k8s-master if a `claude` account ever exists there; today none does.
+- Revoke: delete the Secret in the cluster (Argo CD recreates it with a new token) or remove
+  the bindings from git and the cluster, since the platform tree does not prune.
+
 ## Variables
 
 | Variable | Default | Purpose |
