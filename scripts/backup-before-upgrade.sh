@@ -244,7 +244,7 @@ if [ "$etcd_save" -eq 1 ]; then
     echo "   taking pre-$label"
     if eval "$cmd" >/tmp/etcd-save.$$ 2>&1; then
       for _ in $(seq 1 12); do
-        kubectl get etcdsnapshotfiles.k3s.cattle.io -o jsonpath='{.items[*].spec.snapshotName}' | tr ' ' '\n' | grep -q "^pre-$label" && { found=1; break; }
+        kubectl get etcdsnapshotfiles.k3s.cattle.io -o jsonpath='{.items[*].spec.snapshotName}' | tr ' ' '\n' | grep "^pre-$label" >/dev/null && { found=1; break; }
         sleep 5
       done
       if [ "${found:-0}" = 1 ]; then echo "   snapshot pre-$label recorded"; summary+=("etcd: pre-$label taken"); else echo "   command ran but no pre-$label snapshot appeared"; status=1; fi
