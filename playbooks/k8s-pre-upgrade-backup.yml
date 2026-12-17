@@ -1,0 +1,80 @@
+---
+# Backups to take before a cluster or app upgrade, run on the control plane with the RKE2 kubectl and
+# admin kubeconfig, through the cockpit wrapper (the desktop's claude kubectl is read-only: no secrets,
+# no exec, no Longhorn writes). The work is done by scripts/backup-before-upgrade.sh, a copy of the
+# homelab-gitops script of the same name; etcd snapshots use the local rke2 binary.
+#
+# Exports and dumps go to /var/backups/homelab-upgrade/<label>-<stamp>/ on the control-plane node,
+# root only (dirs 700, files 600). They hold secrets: never copy them into git.
+#
+#   scripts/ansible-on-cockpit.sh playbook playbooks/k8s-pre-upgrade-backup.yml \
+#       -e k8s_prebackup_label=argocd-10-20-12 -e k8s_prebackup_argocd=true
+#       dry run: says what it would do, changes nothing
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/k8s-pre-upgrade-backup.yml \
+#       -e k8s_prebackup_label=argocd-10-20-12 -e k8s_prebackup_argocd=true -e k8s_prebackup_go=true
+#       really do it
+#
+# Switches (any mix; label is required):
+#   -e k8s_prebackup_label=NAME         lowercase, digits and dashes, up to 31 characters
+#   -e k8s_prebackup_argocd=true        export argocd Applications, ApplicationSets, AppProjects,
+#                                       Secrets and ConfigMaps
+#   -e k8s_prebackup_etcd=true          take etcd snapshot pre-<label>
+#   -e k8s_prebackup_namespaces=a,b     Longhorn snapshot + backup of these namespaces' volumes
+#   -e k8s_prebackup_all=true           ... or of every attached volume
+#   -e k8s_prebackup_max_gb=100         skip volumes using more than this (default 100)
+#   -e k8s_prebackup_ysql_db=a,b        YSQL logical dump of these databases
+#   -e k8s_prebackup_go=true            act (with --apply); without it, a dry run
+- name: Backups before an upgrade
+  hosts: k8s_master
+  become: true
+  gather_facts: false
+  vars:
+    pb_go: "{{ (k8s_prebackup_go | default(false) | bool) and not ansible_check_mode }}"
+    pb_args: >-
+      --label {{ k8s_prebackup_label | default('') }}
+      --dir /var/backups/homelab-upgrade
+      {{ ('--namespaces ' ~ k8s_prebackup_namespaces) if (k8s_prebackup_namespaces | default('')) else '' }}
+      {{ '--all' if k8s_prebackup_all | default(false) | bool else '' }}
+      {{ ('--max-actual-gb ' ~ (k8s_prebackup_max_gb | int)) if k8s_prebackup_max_gb is defined else '' }}
+      {{ '--etcd-save' if k8s_prebackup_etcd | default(false) | bool else '' }}
+      {{ '--argocd-export' if k8s_prebackup_argocd | default(false) | bool else '' }}
+      {% for d in (k8s_prebackup_ysql_db | default('')).split(',') if d %}--ysql-dump {{ d }} {% endfor %}
+      {{ '--apply' if pb_go | bool else '' }}
+  tasks:
+    - name: Check the switches
+      ansible.builtin.assert:
+        that:
+          - (k8s_prebackup_label | default('')) is match('^[a-z0-9][a-z0-9-]{0,30}$')
+          - (k8s_prebackup_namespaces | default('')) is match('^[a-z0-9,-]*$')
+          - (k8s_prebackup_ysql_db | default('')) is match('^[A-Za-z0-9_,]*$')
+          - k8s_prebackup_max_gb is not defined or (k8s_prebackup_max_gb | string) is match('^[0-9]+$')
+        fail_msg: >-
+          k8s_prebackup_label is required (lowercase, digits, dashes, up to 31); namespaces are
+          comma-separated names; ysql_db is comma-separated database names; max_gb is a number.
+
+    - name: Plan (dry run) or back up (k8s_prebackup_go=true)
+      ansible.builtin.script: "../scripts/backup-before-upgrade.sh {{ pb_args }}"
+      args:
+        executable: bash
+      environment:
+        KUBECONFIG: /etc/rancher/rke2/rke2.yaml
+        PATH: /var/lib/rancher/rke2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        ETCD_SAVE_CMD: /usr/local/bin/rke2 etcd-snapshot save --name LABEL
+      register: pb_run
+      changed_when: pb_go | bool
+      check_mode: false
+      failed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ pb_run.stdout_lines + (pb_run.stderr_lines | default([])) }}"
+
+    - name: Stop if something requested did not succeed
+      ansible.builtin.fail:
+        msg: "The backup run reported a failure (rc {{ pb_run.rc }}); see the result above."
+      when: pb_run.rc != 0
+
+    - name: Say how to apply
+      ansible.builtin.debug:
+        msg: "Plan only. Re-run with --apply and -e k8s_prebackup_go=true."
+      when: not pb_go | bool
