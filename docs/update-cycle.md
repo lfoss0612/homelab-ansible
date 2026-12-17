@@ -29,6 +29,8 @@ changes (OS releases, Rancher/RKE2, charts with a MAJOR jump, OpenClaw, Zabbix).
 ```bash
 scripts/ansible-on-cockpit.sh playbook --apply playbooks/pre-change-snapshot.yml -e snapshot_targets=<hosts> -e snapshot_change=<name>
 (cd ../homelab-gitops && scripts/backup-before-upgrade.sh --label <name> --namespaces <ns> --etcd-save --apply)
+or, through the cockpit wrapper (no admin kubeconfig needed on the desktop), `playbooks/backup-before-upgrade.yml`
+with `-e k8s_backup_label=<name> -e k8s_backup_namespaces=<ns> -e k8s_backup_etcd_save=true -e k8s_backup_go=true`
 ```
 
 Snapshot method is per host (`pve_snapshot_method`): Proxmox snapshot, or vzdump to PBS where the disks

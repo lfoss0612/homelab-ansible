@@ -1,0 +1,86 @@
+---
+# Backups to take before upgrading something on the cluster, run from the control-plane node with the RKE2
+# admin kubeconfig so it goes through the claude-ansible wrapper (the desktop's claude kubectl is read-only).
+# Same logic as homelab-gitops scripts/backup-before-upgrade.sh; the copy in playbooks/files must be kept in step.
+#
+#   scripts/ansible-on-cockpit.sh playbook playbooks/backup-before-upgrade.yml -e k8s_backup_label=longhorn-1-13-1 -e k8s_backup_all=true
+#       dry run: prints what would be backed up and skipped; changes nothing (also under --check)
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/backup-before-upgrade.yml -e k8s_backup_label=argocd-10-20-12 \
+#       -e k8s_backup_argocd_export=true -e k8s_backup_etcd_save=true -e k8s_backup_go=true
+#
+#   -e k8s_backup_label=NAME           required: lowercase letters, digits, dashes (names the snapshots/backups)
+#   -e k8s_backup_namespaces=a,b       Longhorn volumes of these namespaces
+#   -e k8s_backup_all=true             every attached volume (volumes over 100 GiB, e.g. Ollama, are skipped)
+#   -e k8s_backup_skip_pvc=p1,p2       PVC names to leave out
+#   -e k8s_backup_etcd_save=true       take an etcd snapshot pre-<label> on this node
+#   -e k8s_backup_argocd_export=true   export the argocd Applications, AppProjects, Secrets and ConfigMaps
+#   -e k8s_backup_go=true              really do it (needs --apply)
+#
+# The Argo CD export contains Secrets: it is written to /var/backups/upgrade-backups on k8s-master (root only,
+# mode 700/600), never to git. k8s-master already holds every cluster secret in etcd, so this adds no new
+# place for them to leak from, but a copy on the same node does not survive losing the node: copy it off by hand
+# if that matters for the upgrade at hand. No YSQL dump here (it needs the database): use the script by hand.
+- name: Back up before an upgrade
+  hosts: k8s_master
+  become: true
+  gather_facts: false
+  vars:
+    bu_dir: /var/backups/upgrade-backups
+    bu_env:
+      KUBECONFIG: /etc/rancher/rke2/rke2.yaml
+      PATH: /var/lib/rancher/rke2/bin:/usr/local/bin:/usr/bin:/bin
+      ETCD_SAVE_CMD: /usr/local/bin/rke2 etcd-snapshot save --name LABEL
+    bu_go: "{{ (k8s_backup_go | default(false) | bool) and not ansible_check_mode }}"
+    bu_args: >-
+      --label {{ k8s_backup_label | default('') }}
+      {{ ('--namespaces ' ~ k8s_backup_namespaces) if k8s_backup_namespaces is defined else '' }}
+      {{ '--all' if (k8s_backup_all | default(false) | bool) else '' }}
+      {{ ('--skip-pvc ' ~ k8s_backup_skip_pvc) if k8s_backup_skip_pvc is defined else '' }}
+      {{ '--etcd-save' if (k8s_backup_etcd_save | default(false) | bool) else '' }}
+      {{ '--argocd-export' if (k8s_backup_argocd_export | default(false) | bool) else '' }}
+      --dir {{ bu_dir }}
+      {{ '--apply' if bu_go | bool else '' }}
+  tasks:
+    - name: Check the switches
+      ansible.builtin.assert:
+        that:
+          - k8s_backup_label is defined and k8s_backup_label is match('^[a-z0-9][a-z0-9-]{0,30}$')
+          - (k8s_backup_namespaces | default('')) is match('^[a-z0-9,-]*$')
+          - (k8s_backup_skip_pvc | default('')) is match('^[A-Za-z0-9,._-]*$')
+        fail_msg: "Pass -e k8s_backup_label=<lowercase-with-dashes>; namespaces and skip_pvc are comma-separated names."
+
+    - name: Something must be requested
+      ansible.builtin.assert:
+        that: (k8s_backup_all | default(false) | bool) or k8s_backup_namespaces is defined or (k8s_backup_argocd_export | default(false) | bool) or (k8s_backup_etcd_save | default(false) | bool)
+        fail_msg: "Nothing to back up: pass k8s_backup_all, k8s_backup_namespaces, k8s_backup_argocd_export or k8s_backup_etcd_save."
+
+    - name: openssl and python3 are needed by the script
+      ansible.builtin.shell: "command -v openssl && command -v python3"
+      register: bu_tools
+      changed_when: false
+      check_mode: false
+
+    - name: Run the script (a plan unless k8s_backup_go=true with --apply)
+      ansible.builtin.script: "files/backup-before-upgrade.sh {{ bu_args | trim }}"
+      args:
+        executable: bash
+      environment: "{{ bu_env }}"
+      register: bu_run
+      changed_when: bu_go | bool
+      failed_when: false
+      # The plan is read-only, so it runs even under --check; only an apply changes anything.
+      check_mode: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ bu_run.stdout_lines + (bu_run.stderr_lines | default([])) }}"
+
+    - name: Stop if the script reported a failure
+      ansible.builtin.fail:
+        msg: "backup-before-upgrade.sh exited {{ bu_run.rc }}; see the result above. Do not start the upgrade until it is fixed."
+      when: bu_run.rc != 0
+
+    - name: Say how to apply
+      ansible.builtin.debug:
+        msg: "Plan only. Re-run with --apply and -e k8s_backup_go=true to take the backups."
+      when: not bu_go | bool
