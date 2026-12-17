@@ -30,7 +30,8 @@ kubectl get nodes -o custom-columns=N:.metadata.name,P:.status.allocatable.pods,
 - **Per-node pod limit**: a Rancher chart takeover can launch dozens of `helm-operation` pods at once; the
   nodes hit the pod limit on 2026-11-15. Confirm headroom (allocatable pods minus running pods on the
   node) or raise `max-pods` first.
-- **Backups**: etcd snapshot (`scripts/backup-before-upgrade.sh --etcd-save` in homelab-gitops), Longhorn
+- **Backups**: etcd snapshot (on the control plane pass `-e rke2_etcd_save=true` to `rke2-node-upgrade.yml`, which takes
+  `pre-<target>` itself; `backup-before-upgrade.sh --etcd-save` can no longer reach the node through the wrapper), Longhorn
   backups of attached volumes, and for Rancher its own backup/export of the `cattle-system` objects.
 - **SUC plan**: the system-upgrade-controller plan drains with a plain drain, which hangs on Longhorn's
   instance-manager PDB. Keep plans without a drain, or give them the selector

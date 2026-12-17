@@ -7,6 +7,9 @@
 #       dry run: pre-checks only
 #   scripts/ansible-on-cockpit.sh playbook --apply playbooks/rke2-node-upgrade.yml -e rke2_node=... -e rke2_target=... -e rke2_go=true
 #   -e rke2_allow_control_plane=true   needed for k8s-master (single etcd: the API is down while it restarts)
+#   -e rke2_etcd_save=true             on the control plane, take a pre-<target> etcd snapshot as part of the run
+#                                      (no separate ad-hoc step; the claude-ansible wrapper has none). Dry runs skip
+#                                      the snapshot and the freshness check, which the apply then satisfies.
 #   -e rke2_force_drain=true           bypass PDBs the graceful drain could not satisfy (an outage for what they protect)
 #
 # Steps: pre-checks (target is the same or the next minor, every node Ready, a recent etcd snapshot on
@@ -73,6 +76,12 @@
         that: rk_notready | length == 0
         fail_msg: "Not Ready: {{ rk_notready | join(', ') }}"
 
+    - name: Control plane, take an etcd snapshot when asked
+      ansible.builtin.command: "/usr/local/bin/rke2 etcd-snapshot save --name pre-{{ rke2_target | regex_replace('[^A-Za-z0-9]', '-') }}"
+      delegate_to: "{{ cp }}"
+      changed_when: true
+      when: is_cp | bool and (rke2_etcd_save | default(false) | bool)
+
     - name: Control plane, a recent etcd snapshot
       ansible.builtin.shell: "find {{ snap_dir }} -type f -mmin -90 | head -1"
       delegate_to: "{{ cp }}"
@@ -80,7 +89,8 @@
       changed_when: false
       check_mode: false
       failed_when: rk_snap.stdout | trim | length == 0
-      when: is_cp | bool
+      # In a dry run the snapshot above is skipped, so do not demand a fresh one when it will be taken.
+      when: is_cp | bool and not (ansible_check_mode and (rke2_etcd_save | default(false) | bool))
 
     - name: Longhorn volumes must be healthy
       ansible.builtin.shell: >-
