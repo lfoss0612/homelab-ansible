@@ -56,11 +56,21 @@
 # (this VM has none) does not take effect until the guest reboots -- if this
 # ever needs re-applying, expect `qm set` to succeed immediately but the
 # guest's own /proc/meminfo to keep showing the old ceiling until then.
+#
+# 2026-12-17 -- ballooning OFF for VM 100 (balloon 8192 -> 0), memory stays
+# 24576. With hostpci0 (the RTX 5090) every page of guest RAM is pinned on
+# the host by vfio, so inflating the balloon frees nothing on pve-ai: it only
+# shrinks what the guest sees. pve-ai's auto-ballooning did exactly that
+# (host at ~55.6 of 60.4 GB, mostly ZFS ARC), holding the guest at its 8G
+# floor: kubelet reported Capacity 8711036Ki (~8.3GiB), node requests sat at
+# 99%, and open-webui-0 was OOM-killed repeatedly (homelab-gitops #36-#38).
+# balloon: 0 gives the guest a fixed 24G. Takes effect on VM 100's next
+# start; kubelet re-reads Capacity at that boot (rke2-wait-for-memory-boot-fix).
 proxmox_qm_config:
   - vmid: 100   # k8s-worker-2 -- RTX 5090 passthrough, LiteLLM/Ollama host
     settings:
-      memory: 24576   # ceiling, halved from 49152 2026-09-27 (see note above)
-      balloon: 8192    # floor, halved from 24576 2026-09-27 (see note above)
+      memory: 24576   # fixed size, halved from 49152 2026-09-27 (see note above)
+      balloon: 0       # ballooning off 2026-12-17 (passthrough pins all RAM anyway)
 
 # -----------------------
 # Wall-clock schedules converted to UTC when this host moves to fleet_timezone (Etc/UTC), applied
