@@ -1,0 +1,77 @@
+---
+# Move Longhorn volumes to a new engine image (live engine upgrade, no detach), one volume at a time,
+# after the Longhorn chart bump has deployed the new engine image. Runs on the control plane with the
+# RKE2 kubectl and admin kubeconfig, through the cockpit wrapper; the desktop's claude kubectl is
+# read-only and cannot. Same logic as homelab-gitops scripts/longhorn-engine-upgrade.sh (the human
+# path from a workstation with a writable kubeconfig); the work is done by scripts/longhorn-engine-upgrade.py.
+#
+#   scripts/ansible-on-cockpit.sh playbook playbooks/longhorn-engine-upgrade.yml
+#       dry run: prints the target image, engine images, and the volumes it would move
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/longhorn-engine-upgrade.yml \
+#       -e k8s_engine_volume=pvc-a33fecf3-0af3-4b7c-b613-7db2919ef955 -e k8s_engine_go=true
+#       one volume first (comma-separated list for several)
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/longhorn-engine-upgrade.yml -e k8s_engine_go=true
+#       every volume not on the target yet
+#   -e k8s_engine_version=v1.13.1   target engine image tag (default: the newest deployed one)
+#   -e k8s_engine_timeout=300       seconds each volume may take to settle (default 180)
+#
+# Order: small attached volumes first, yugabytedb last (gated: yb-admin must list an ALIVE tablet
+# server before and after each of its volumes), detached volumes just get the new image set. Any
+# volume that does not settle healthy on the new image stops the whole run with that volume left as
+# it is; re-running picks up where it stopped. Degraded attached volumes are skipped and listed.
+# Run it after the Longhorn chart sync, with recent backups (docs: homelab-gitops chart-upgrade skill).
+- name: Longhorn live engine upgrade
+  hosts: k8s_master
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /var/lib/rancher/rke2/bin/kubectl
+    kenv: { KUBECONFIG: /etc/rancher/rke2/rke2.yaml }
+    le_go: "{{ (k8s_engine_go | default(false) | bool) and not ansible_check_mode }}"
+    le_args: >-
+      {{ kubectl }}
+      {{ ('--image ' ~ k8s_engine_version) if k8s_engine_version is defined else '' }}
+      {% for v in (k8s_engine_volume | default('')).split(',') if v %}--volume {{ v }} {% endfor %}
+      --timeout {{ k8s_engine_timeout | default(180) | int }}
+      {{ '--apply' if le_go | bool else '' }}
+  tasks:
+    - name: Check the switches
+      ansible.builtin.assert:
+        that:
+          - k8s_engine_version is not defined or k8s_engine_version is match('^v[0-9]+\.[0-9]+\.[0-9]+$')
+          - (k8s_engine_volume | default('')) is match('^[a-z0-9,-]*$')
+        fail_msg: "k8s_engine_version is vX.Y.Z; k8s_engine_volume is Longhorn volume names, comma-separated."
+
+    - name: Every Longhorn volume that is attached must be healthy before starting
+      ansible.builtin.shell: >-
+        {{ kubectl }} get volumes.longhorn.io -n longhorn-system -o json
+        | python3 -c "import json,sys;print(' '.join(v['metadata']['name'] for v in json.load(sys.stdin)['items'] if v['status'].get('state')=='attached' and v['status'].get('robustness')!='healthy'))"
+      environment: "{{ kenv }}"
+      register: le_unhealthy
+      changed_when: false
+      check_mode: false
+      failed_when: le_unhealthy.stdout | trim | length > 0
+
+    - name: Plan (dry run) or upgrade (k8s_engine_go=true)
+      ansible.builtin.script: "../scripts/longhorn-engine-upgrade.py {{ le_args }}"
+      args:
+        executable: python3
+      environment: "{{ kenv }}"
+      register: le_run
+      changed_when: le_go | bool and ' volume(s) on ' in le_run.stdout
+      check_mode: false
+      failed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ le_run.stdout_lines + (le_run.stderr_lines | default([])) }}"
+
+    - name: Stop if the script stopped
+      ansible.builtin.fail:
+        msg: "The engine upgrade stopped (rc {{ le_run.rc }}); see the result above. The volume it names was left as it is."
+      when: le_run.rc != 0
+
+    - name: Say how to apply
+      ansible.builtin.debug:
+        msg: "Plan only. Re-run with --apply and -e k8s_engine_go=true (try -e k8s_engine_volume=<one> first)."
+      when: not le_go | bool
