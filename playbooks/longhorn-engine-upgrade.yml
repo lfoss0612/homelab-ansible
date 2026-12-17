@@ -1,0 +1,93 @@
+---
+# Move Longhorn volumes to the new engine image (live engine upgrade, one volume at a time) from the
+# control-plane node with the RKE2 admin kubeconfig, so it runs through the claude-ansible wrapper.
+# Run it AFTER the Longhorn chart bump has synced and the new engine image shows as deployed, and after
+# Longhorn backups (homelab-gitops scripts/backup-before-upgrade.sh --all). It is the same logic as
+# homelab-gitops scripts/longhorn-engine-upgrade.sh; the copy in playbooks/files must be kept in step.
+#
+#   scripts/ansible-on-cockpit.sh playbook playbooks/longhorn-engine-upgrade.yml
+#       dry run: prints the plan (volumes, state, from-image), changes nothing. Always read-only.
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/longhorn-engine-upgrade.yml -e k8s_longhorn_volume=pvc-a33fecf3-0af3-4b7c-b613-7db2919ef955 -e k8s_longhorn_go=true
+#       try ONE volume first (a small one)
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/longhorn-engine-upgrade.yml -e k8s_longhorn_go=true
+#       every remaining volume, with the YugabyteDB health gate
+#
+#   -e k8s_longhorn_volume=NAME   only this volume
+#   -e k8s_longhorn_image=vX.Y.Z  target engine image tag (default: the newest deployed engine image)
+#   -e k8s_longhorn_yb_gate=false do not check YugabyteDB around each yugabytedb volume (default: check)
+#
+# The script stops at the first unhealthy step and leaves that volume as it is (exit 1 fails the play).
+# Degraded attached volumes are skipped and listed; detached ones just get the new image set.
+- name: Upgrade Longhorn volumes to the new engine image
+  hosts: k8s_master
+  become: true
+  gather_facts: false
+  vars:
+    lh_script: /var/tmp/longhorn-engine-upgrade.sh
+    lh_env:
+      KUBECONFIG: /etc/rancher/rke2/rke2.yaml
+      PATH: /var/lib/rancher/rke2/bin:/usr/local/bin:/usr/bin:/bin
+    lh_yb_gate: >-
+      yugabytedb=kubectl exec -n yugabytedb yb-tserver-0 -c yb-tserver --
+      yb-admin -master_addresses yb-masters:7100 list_all_tablet_servers | grep -q ALIVE
+    lh_args: >-
+      {{ ('--volume ' ~ k8s_longhorn_volume) if k8s_longhorn_volume is defined else '' }}
+      {{ ('--image ' ~ k8s_longhorn_image) if k8s_longhorn_image is defined else '' }}
+  tasks:
+    - name: jq is needed by the script
+      ansible.builtin.command: which jq
+      register: lh_jq
+      changed_when: false
+      failed_when: lh_jq.rc != 0
+      check_mode: false
+
+    - name: Copy the script to the control-plane node
+      ansible.builtin.copy:
+        src: files/longhorn-engine-upgrade.sh
+        dest: "{{ lh_script }}"
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Is the script on the node (a dry run only simulates the copy)
+      ansible.builtin.stat:
+        path: "{{ lh_script }}"
+      register: lh_have
+      check_mode: false
+
+    - name: Plan (read-only, always runs)
+      ansible.builtin.command:
+        argv: "{{ ['bash', lh_script] + (lh_args | trim | split) }}"
+      environment: "{{ lh_env }}"
+      register: lh_plan
+      changed_when: false
+      check_mode: false
+      # In a dry run the copy above is only simulated, so a first-ever run has nothing to execute yet.
+      when: not ansible_check_mode or lh_have.stat.exists
+
+    - name: Show the plan
+      ansible.builtin.debug:
+        var: lh_plan.stdout_lines
+      when: lh_plan is not skipped
+
+    - name: Require the go-ahead
+      ansible.builtin.assert:
+        that: k8s_longhorn_go | default(false) | bool
+        fail_msg: "Plan only. Pass -e k8s_longhorn_go=true with --apply to upgrade (try -e k8s_longhorn_volume=<one> first)."
+      when: not ansible_check_mode
+
+    - name: Upgrade
+      ansible.builtin.command:
+        argv: >-
+          {{ ['bash', lh_script, '--apply', '--timeout', '300']
+             + (lh_args | trim | split)
+             + (['--gate', lh_yb_gate] if (k8s_longhorn_yb_gate | default(true) | bool) else []) }}
+      environment: "{{ lh_env }}"
+      register: lh_run
+      changed_when: "'volume(s) on' in lh_run.stdout"
+      when: not ansible_check_mode
+
+    - name: Show the result
+      ansible.builtin.debug:
+        var: lh_run.stdout_lines
+      when: lh_run is not skipped

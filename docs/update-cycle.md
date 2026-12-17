@@ -100,7 +100,9 @@ For each app, `chart-upgrade` (skill in homelab-gitops): `chart-diff.py`, backup
 git, refresh the parent `platform-<ns>` app, sync, verify. Order follows the tiers in
 `docs/app-upgrade-risks.md`: routine first, data and platform apps (Longhorn, Yugabyte, GPU operator,
 Rancher) one at a time, Argo CD itself last. After a Longhorn chart bump:
-`scripts/longhorn-engine-upgrade.sh` (one volume first). After GPU/driver/Ollama changes:
+`playbooks/longhorn-engine-upgrade.yml` through the cockpit wrapper (dry run prints the plan; one volume first with
+`-e k8s_longhorn_volume=...`; `-e k8s_longhorn_go=true` with `--apply` to act), or the same logic as
+homelab-gitops `scripts/longhorn-engine-upgrade.sh` with an admin kubeconfig. After GPU/driver/Ollama changes:
 `scripts/gpu-check.sh`. Human judgment: release notes, pausing or dropping a service, accepting an outage.
 
 ## 6. OpenClaw
