@@ -1,0 +1,55 @@
+---
+# Install and configure unattended-upgrades so every apt host installs SECURITY updates by itself.
+#
+# Usage (dry run first):
+#   scripts/ansible-on-cockpit.sh playbook playbooks/unattended-upgrades.yml
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/unattended-upgrades.yml
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/unattended-upgrades.yml -e unattended_upgrades_hosts=zabbix.home.lan
+#
+# What it sets up on each host:
+#   * the unattended-upgrades package, and the daily apt timers enabled;
+#   * security-only origins (Debian-Security / Ubuntu -security). Point-release updates, backports and
+#     third-party repos (Proxmox, Zabbix, NodeSource, NVIDIA, Docker...) are NOT in the list, so
+#     they still move only through os-update.yml / the update cycle;
+#   * Automatic-Reboot "false" everywhere. It never reboots. Hosts needing one still show up in the
+#     reboot check of os-update.yml / Zabbix, and fleet-reboot.yml stays the only thing that reboots.
+#     Since nothing reboots, no Zabbix maintenance window is needed;
+#   * a package blacklist (kernels, NVIDIA/CUDA, ZFS, Proxmox, containerd, Docker) as a second guard;
+#   * the run time pinned to unattended_upgrades_time (UTC, default 08:00 plus up to 60 min of jitter,
+#     i.e. about 03:00 New York) via a drop-in on apt-daily-upgrade.timer.
+#
+# Excluded by default (override with -e unattended_upgrades_hosts=... to take them on deliberately):
+#   * api_managed (opnsense, litellm) - no SSH; a local-connection apt task would SUCCEED on cockpit.
+#   * pve-router - hosts OPNsense and cockpit; needs its own decision (also -e confirm_pve_router=true).
+#   * k8s-worker-2 - RTX 5090 node on Ubuntu with DKMS NVIDIA drivers; patch it in its own window.
+# pve and pve-ai are included: Proxmox packages come from the Proxmox repo, which is not matched, so only
+# Debian-Security packages are touched there.
+#
+# Re-running is a no-op once converged.
+
+- name: Unattended security upgrades
+  hosts: >-
+    {{ unattended_upgrades_hosts | default(
+         'all:!api_managed:!openclaw_optional:!pve-router.home.lan:!k8s-worker-2.home.lan') }}
+  become: true
+  gather_facts: false
+  serial: "{{ unattended_upgrades_serial | default(4) }}"
+
+  tasks:
+    - name: Guard pve-router
+      ansible.builtin.import_tasks: tasks/confirm-pve-router.yml
+
+    - name: Configure unattended-upgrades on this host
+      ansible.builtin.include_tasks: tasks/unattended-upgrades-host.yml
+
+
+# desktop may be powered off; skipped silently then, so the weekly timer never goes red because of it.
+- name: Unattended security upgrades (intermittently-powered hosts)
+  hosts: openclaw_optional
+  become: true
+  gather_facts: false
+  ignore_unreachable: true
+
+  tasks:
+    - name: Configure unattended-upgrades on this host
+      ansible.builtin.include_tasks: tasks/unattended-upgrades-host.yml

@@ -1,0 +1,112 @@
+---
+# Per-host body of playbooks/unattended-upgrades.yml. Debian and Ubuntu only (apt).
+
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name: unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+# Sits after the package's own 50unattended-upgrades. `#clear` drops its origin list (Debian's default
+# includes the main suite, i.e. point releases, not only security) and ours replaces it.
+- name: Security-only unattended-upgrades policy
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/52homelab-unattended-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      // Managed by Ansible (playbooks/unattended-upgrades.yml). Do not edit by hand.
+      #clear Unattended-Upgrade::Origins-Pattern;
+      Unattended-Upgrade::Origins-Pattern {
+          "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+          "origin=Debian,codename=${distro_codename}-security,label=Debian";
+          "origin=Ubuntu,codename=${distro_codename}-security,label=Ubuntu";
+      };
+      // Never reboot on our own; fleet-reboot.yml decides when a host goes down.
+      Unattended-Upgrade::Automatic-Reboot "false";
+      Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
+      Unattended-Upgrade::Remove-Unused-Dependencies "false";
+      Unattended-Upgrade::MinimalSteps "true";
+      Unattended-Upgrade::SyslogEnable "true";
+      Unattended-Upgrade::Mail "";
+      // Keep local config files on conflict instead of waiting on a prompt.
+      Dpkg::Options { "--force-confdef"; "--force-confold"; };
+      // Second guard: these only move through the deliberate update cycle.
+      Unattended-Upgrade::Package-Blacklist {
+          "linux-image-.*";
+          "linux-headers-.*";
+          "proxmox-kernel-.*";
+          "proxmox-ve";
+          "pve-.*";
+          "libpve-.*";
+          "zfs.*";
+          "libzfs.*";
+          "nvidia-.*";
+          "libnvidia-.*";
+          "cuda-.*";
+          "containerd.*";
+          "docker.*";
+      };
+
+- name: Enable the daily update and unattended upgrade runs
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      // Managed by Ansible (playbooks/unattended-upgrades.yml).
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+- name: Create the apt-daily-upgrade.timer drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/apt-daily-upgrade.timer.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Pin the upgrade run to a fixed UTC window
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/apt-daily-upgrade.timer.d/homelab-window.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (playbooks/unattended-upgrades.yml).
+      [Timer]
+      OnCalendar=
+      OnCalendar=*-*-* {{ unattended_upgrades_time | default('08:00') }} UTC
+      RandomizedDelaySec={{ unattended_upgrades_jitter | default('60m') }}
+      Persistent=true
+  register: uu_timer_dropin
+
+- name: Reload systemd after a timer change
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: uu_timer_dropin is changed
+
+- name: Enable the apt timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+  # LXC guests and some minimal hosts may mask these; surface that rather than fail the fleet.
+  failed_when: false
+  register: uu_timers
+
+- name: Report timers that could not be enabled
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: {{ item.item }} not enabled ({{ item.msg | default('unknown') }})"
+  loop: "{{ uu_timers.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.failed | default(false) or item.msg is defined
