@@ -44,6 +44,11 @@ scripts/ansible-on-cockpit.sh playbook playbooks/fleet-reboot.yml               
 scripts/ansible-on-cockpit.sh playbook --apply playbooks/fleet-reboot.yml -e reboot_host=<host> -e reboot_go=true
 ```
 
+`unattended-upgrades.yml` installs unattended-upgrades on every apt host (security-only origins, never reboots,
+blacklists kernels/NVIDIA/ZFS/Proxmox/containerd/Docker, runs ~08:00 UTC). It leaves pve-router and k8s-worker-2
+out by default, like `os-update.yml`. It does not replace the update cycle: non-security updates and reboots
+still go through `os-update.yml` and `fleet-reboot.yml`; a host with a pending reboot still shows in the reboot check.
+
 `os-update.yml` never reboots and excludes pve-router, k8s-worker-2 and the control node by design
 (see its header). `fleet-reboot.yml` does one host per run with the gate for its kind: Kubernetes (drain,
 Longhorn detach, Ready, uncordon), Proxmox (quorum survives, boot pin versus newest kernel), PBS (no
