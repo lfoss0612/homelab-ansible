@@ -1,0 +1,169 @@
+---
+# Alert when an ArgoCD Application is OutOfSync or not Healthy.
+#
+# homelab-vault TODO.md, Monitoring "Still open": "ArgoCD Application sync/health". As of
+# 2026-12-19 only pod and workload health in the argocd namespace and the argocd-server VIP ICMP
+# check exist (Zabbix API, read-only check); nothing alerts on an Application that is OutOfSync
+# or Degraded.
+#
+# Mechanism, a push from the control-plane node (reasons in scripts/argocd-app-push.sh):
+# every 5 minutes k8s-master reads the Application custom resources with the RKE2 kubectl and
+# sends counts by zabbix_sender to the rke2-proxy (oom_zabbix_server in
+# host_vars/k8s-master.home.lan.yml; the server refuses trapper data for a proxy-monitored
+# host). Trapper items on k8s-master.home.lan:
+#   argocd.apps.total / outofsync / unhealthy / problems   unsigned
+#   argocd.apps.problem_list                               text, the names, only while problems
+# Triggers on k8s-master.home.lan:
+#   "ArgoCD: Application(s) OutOfSync or not Healthy"   Average, min(problems, 30m) > 0, so a sync
+#                                                       in progress or a rollout does not page
+#   "ArgoCD: Application status not reporting"          Warning, nodata 30m (timer dead, kubectl
+#                                                       failing, or the proxy path broken)
+#
+# EXPECT A PROBLEM ON DAY ONE: homelab-vault TODO.md records comfyui-gui as still Unknown, which
+# counts as not Healthy. The trigger will fire 30 minutes after the first push. Either fix the
+# app, or put its name in argocd_ignore_apps below (the script then leaves it out of every
+# count) in a follow-up PR; this play does not ignore anything by default so the gap is visible.
+#
+# Order: Zabbix objects first (so the first push is not discarded), then the node.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-argocd-app-health-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-argocd-app-health-monitoring.yml
+
+- name: Create the ArgoCD items and triggers in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    argocd_zabbix_host: "k8s-master.home.lan"
+
+    zbx_items:
+      - {host: "k8s-master.home.lan", key: "argocd.apps.total", name: "ArgoCD: Applications", type: 2, value_type: 3,
+         description: "Number of ArgoCD Application resources. Pushed every 5 minutes by argocd-app-push.timer on k8s-master.",
+         tags: [{tag: "component", value: "argocd"}]}
+      - {host: "k8s-master.home.lan", key: "argocd.apps.outofsync", name: "ArgoCD: Applications not Synced", type: 2, value_type: 3,
+         description: "Applications whose sync status is not Synced (OutOfSync or Unknown), minus argocd_ignore_apps.",
+         tags: [{tag: "component", value: "argocd"}]}
+      - {host: "k8s-master.home.lan", key: "argocd.apps.unhealthy", name: "ArgoCD: Applications not Healthy", type: 2, value_type: 3,
+         description: "Applications whose health is not Healthy (Progressing, Degraded, Missing, Suspended, Unknown), minus argocd_ignore_apps.",
+         tags: [{tag: "component", value: "argocd"}]}
+      - {host: "k8s-master.home.lan", key: "argocd.apps.problems", name: "ArgoCD: Applications with a problem", type: 2, value_type: 3,
+         description: "Applications that are not Synced or not Healthy, each counted once. The trigger reads this.",
+         tags: [{tag: "component", value: "argocd"}]}
+      - {host: "k8s-master.home.lan", key: "argocd.apps.problem_list", name: "ArgoCD: Applications with a problem (names)", type: 2, value_type: 4,
+         description: "name(Sync/Health) for up to 20 problem Applications. Only sent while there are problems, so it keeps its last value afterwards.",
+         tags: [{tag: "component", value: "argocd"}]}
+
+    zbx_triggers:
+      - host: "k8s-master.home.lan"
+        description: "ArgoCD: Application(s) OutOfSync or not Healthy"
+        expression: "min(/k8s-master.home.lan/argocd.apps.problems,30m)>0"
+        priority: 3
+        manual_close: 0
+        comments: "See the item ArgoCD: Applications with a problem (names) for which ones. argocd app list, or the ArgoCD UI; the argocd-force-sync skill resyncs one. Needs to hold for 30 minutes, so a sync or rollout in progress does not page."
+        tags: [{tag: "component", value: "argocd"}]
+      - host: "k8s-master.home.lan"
+        description: "ArgoCD: Application status not reporting"
+        expression: "nodata(/k8s-master.home.lan/argocd.apps.problems,30m)=1"
+        priority: 2
+        manual_close: 1
+        comments: "No push for 30 minutes: argocd-app-push.timer is stopped, kubectl fails on k8s-master, or the rke2-proxy address in host_vars/k8s-master.home.lan.yml (oom_zabbix_server) changed. journalctl -u argocd-app-push on k8s-master."
+        tags: [{tag: "component", value: "argocd"}]
+
+  tasks:
+    - name: Create the Zabbix objects
+      ansible.builtin.include_tasks: tasks/zabbix-ensure-objects.yml
+
+- name: Deploy the ArgoCD Application push on the control-plane node
+  hosts: k8s_master
+  become: true
+
+  vars:
+    argocd_ignore_apps: []
+
+  handlers:
+    - name: systemd_daemon_reload
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+  tasks:
+    - name: Ensure zabbix_sender is installed
+      ansible.builtin.apt:
+        name: zabbix-sender
+        state: present
+        cache_valid_time: 3600
+
+    - name: Install the push script
+      ansible.builtin.copy:
+        src: ../scripts/argocd-app-push.sh
+        dest: /usr/local/bin/argocd-app-push
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Install the service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/argocd-app-push.service
+        mode: "0644"
+        owner: root
+        group: root
+        content: |
+          [Unit]
+          Description=Push ArgoCD Application sync and health counts to Zabbix
+
+          [Service]
+          Type=oneshot
+          Environment="ZABBIX_SERVER={{ oom_zabbix_server | default('10.0.5.9') }}"
+          Environment="ZABBIX_PORT=10051"
+          Environment="ARGOCD_IGNORE={{ argocd_ignore_apps | join(' ') }}"
+          ExecStart=/usr/local/bin/argocd-app-push
+          StandardOutput=journal
+          StandardError=journal
+      notify: systemd_daemon_reload
+
+    - name: Install the timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/argocd-app-push.timer
+        mode: "0644"
+        owner: root
+        group: root
+        content: |
+          [Unit]
+          Description=Push ArgoCD Application status to Zabbix every 5 minutes
+
+          [Timer]
+          OnBootSec=5min
+          OnUnitActiveSec=5min
+          AccuracySec=30s
+
+          [Install]
+          WantedBy=timers.target
+      notify: systemd_daemon_reload
+
+    - name: Reload systemd so the units exist before they are enabled
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start the timer
+      ansible.builtin.systemd_service:
+        name: argocd-app-push.timer
+        enabled: true
+        state: started
+
+    - name: Run one push now so values appear without waiting
+      # lint-check-mode: ignore (pushes values to Zabbix; not for a dry run)
+      ansible.builtin.command: /usr/local/bin/argocd-app-push
+      environment:
+        ZABBIX_SERVER: "{{ oom_zabbix_server | default('10.0.5.9') }}"
+        ZABBIX_PORT: "10051"
+        ARGOCD_IGNORE: "{{ argocd_ignore_apps | join(' ') }}"
+      register: argocd_first
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Show the first push
+      ansible.builtin.debug:
+        msg: "{{ argocd_first.stderr_lines | default([]) }}"
+      when: not ansible_check_mode

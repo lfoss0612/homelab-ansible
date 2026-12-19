@@ -1,0 +1,177 @@
+---
+# Alert on failed or missing Proxmox VE backups and Proxmox Backup Server jobs.
+#
+# homelab-vault TODO.md, Monitoring "Still open": "Proxmox backup job failures, fencing,
+# replication" and "PBS job failure/staleness". As of 2026-12-19 neither has any vzdump, task
+# or job item or trigger on any node (Zabbix API, read-only check); only storage space is
+# watched. Fencing and replication are left out: no HA resources or replication jobs are
+# defined (checked with the read-only proxmox list_backup_jobs / replication tools 2026-12-19),
+# so there is nothing for them to watch.
+#
+# Mechanism, a push, not the notification-webhook shim the TODO sketched: scripts/job-status-push.sh
+# reads each product's task list (pvesh on PVE, proxmox-backup-manager on PBS) every 15 minutes
+# and sends counts by zabbix_sender. No listener, no change to the Proxmox notification
+# targets, and a dead timer shows up as nodata, which a silent webhook never could.
+#
+# Backup schedules found on 2026-12-19 (cluster backup jobs), which set the staleness limits:
+#   pve         daily 07:00 (VMs 103, 105) and Sun 07:30 (112, 104, 111, 109, 102)   limit 36 h
+#   pve-ai      daily 06:30 (VM 100)                                                limit 36 h
+#   pve-router  Sat 06:00 (VM 106) and Sun 06:30 (101, 107, 108), weekly            limit 8 days
+#   pbs         receives all of the above; GC runs weekly (Thursday, set 2026-12-05) limit 9 days
+# job_stale_seconds below carries these; change it there if a schedule changes.
+#
+# Objects per PVE node (trapper items, all pushed by the timer):
+#   job.pve.vzdump.failed24h   failed vzdump tasks that ended in the last 24 h
+#   job.pve.vzdump.lastok_age  seconds since the last OK / WARNINGS vzdump (-1: none in 14 days)
+#   job.pve.last_failure       text, the newest failure
+# and per PBS host job.pbs.failed24h, job.pbs.backup.lastok_age, job.pbs.gc.lastok_age,
+# job.pbs.last_failure. Triggers (all Average, so Telegram fires):
+#   "Proxmox backup: vzdump failed in the last 24h on <host>"   last(failed24h) > 0
+#   "Proxmox backup: no successful vzdump on <host> for <limit>" last(lastok_age) > limit
+#   "PBS: job failed in the last 24h on <host>"                 last(failed24h) > 0
+#   "PBS: no successful backup / garbage collection on <host>"  last(lastok_age) > limit
+#   "... job results not reporting on <host>"                   Warning, nodata 1h
+# A failure alert clears on its own once the failed task is more than 24 h old; the staleness
+# alerts clear on the next good run. -1 (task history shorter than the window) never fires.
+#
+# Order matters: the Zabbix objects are created first, so the first push is not discarded.
+#
+# Not seen by a dry run: whether the first push finds old failures (a task in the last 24 h that
+# failed would alert immediately; that is a real finding). Task history on PVE and PBS rotates, so
+# the 14 day lookback is a ceiling, not a promise.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-job-status-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-job-status-monitoring.yml
+
+- name: Create the job-status items and triggers in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    pve_job_hosts: "{{ groups['pve_backup_monitored'] | default([]) }}"
+    pbs_job_hosts: "{{ groups['pbs_job_monitored'] | default([]) }}"
+
+    # Seconds without a successful job before the staleness trigger fires.
+    job_stale_seconds:
+      pve.home.lan: 129600       # 36 h, daily job
+      pve-ai.home.lan: 129600    # 36 h, daily job
+      pve-router.home.lan: 691200  # 8 days, weekly jobs
+    pbs_backup_stale_seconds: 129600   # 36 h
+    pbs_gc_stale_seconds: 777600       # 9 days, weekly GC
+
+  tasks:
+    - name: Assert the inventory groups exist
+      ansible.builtin.assert:
+        that:
+          - pve_job_hosts | length > 0
+          - pbs_job_hosts | length > 0
+        fail_msg: "[pve_backup_monitored] or [pbs_job_monitored] is empty or missing from the inventory."
+
+    - name: Build the item and trigger lists
+      ansible.builtin.set_fact:
+        zbx_items: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in pve_job_hosts -%}
+          {%- set ns.l = ns.l + [
+            {'host': h, 'key': 'job.pve.vzdump.failed24h', 'name': 'Proxmox backup: failed vzdump tasks (24h)', 'type': 2, 'value_type': 3,
+             'description': 'Pushed every 15 minutes by job-status-push.timer. Finished vzdump tasks on this node in the last 24h whose status is neither OK nor WARNINGS.',
+             'tags': [{'tag': 'component', 'value': 'pve-backup'}]},
+            {'host': h, 'key': 'job.pve.vzdump.lastok_age', 'name': 'Proxmox backup: seconds since last good vzdump', 'type': 2, 'value_type': 0, 'units': 's',
+             'description': 'Seconds since a vzdump task on this node ended OK or with warnings. -1 when none is in the 14 day task history.',
+             'tags': [{'tag': 'component', 'value': 'pve-backup'}]},
+            {'host': h, 'key': 'job.pve.last_failure', 'name': 'Proxmox backup: newest failure', 'type': 2, 'value_type': 4,
+             'description': 'End time, guest id and status of the newest failed vzdump task. Only sent while one exists in the last 24h, so it keeps its last value afterwards.',
+             'tags': [{'tag': 'component', 'value': 'pve-backup'}]}] -%}
+          {%- endfor -%}
+          {%- for h in pbs_job_hosts -%}
+          {%- set ns.l = ns.l + [
+            {'host': h, 'key': 'job.pbs.failed24h', 'name': 'PBS: failed jobs (24h)', 'type': 2, 'value_type': 3,
+             'description': 'Pushed every 15 minutes by job-status-push.timer. Finished backup, verify, garbage collection, prune and sync tasks in the last 24h that failed.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]},
+            {'host': h, 'key': 'job.pbs.backup.lastok_age', 'name': 'PBS: seconds since last good backup', 'type': 2, 'value_type': 0, 'units': 's',
+             'description': 'Seconds since a backup task ended OK or with warnings. -1 when none is in the task history.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]},
+            {'host': h, 'key': 'job.pbs.gc.lastok_age', 'name': 'PBS: seconds since last good garbage collection', 'type': 2, 'value_type': 0, 'units': 's',
+             'description': 'Seconds since a garbage collection ended OK. -1 when none is in the task history.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]},
+            {'host': h, 'key': 'job.pbs.last_failure', 'name': 'PBS: newest failure', 'type': 2, 'value_type': 4,
+             'description': 'End time, job type, id and status of the newest failed task in the last 24h.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+        zbx_triggers: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in pve_job_hosts -%}
+          {%- set lim = job_stale_seconds[h] | default(129600) -%}
+          {%- set ns.l = ns.l + [
+            {'host': h, 'description': 'Proxmox backup: vzdump failed in the last 24h on ' ~ h,
+             'expression': 'last(/' ~ h ~ '/job.pve.vzdump.failed24h)>0', 'priority': 3,
+             'comments': 'A vzdump task failed. Newest failure: see item "Proxmox backup: newest failure". Task log: Datacenter > node > Tasks, or pvesh get /nodes/' ~ h.split('.')[0] ~ '/tasks --typefilter vzdump. Clears itself once the failure is more than 24h old.',
+             'tags': [{'tag': 'component', 'value': 'pve-backup'}]},
+            {'host': h, 'description': 'Proxmox backup: no successful vzdump on ' ~ h ~ ' for ' ~ (lim // 3600) ~ 'h',
+             'expression': 'last(/' ~ h ~ '/job.pve.vzdump.lastok_age)>' ~ lim, 'priority': 3,
+             'comments': 'No vzdump on this node has ended OK within its schedule limit (limits in playbooks/zabbix-job-status-monitoring.yml, from the cluster backup jobs). The job may be disabled, the node down at its start time, or every run failing.',
+             'tags': [{'tag': 'component', 'value': 'pve-backup'}]},
+            {'host': h, 'description': 'Proxmox backup: job results not reporting on ' ~ h,
+             'expression': 'nodata(/' ~ h ~ '/job.pve.vzdump.failed24h,1h)=1', 'priority': 2, 'manual_close': 1,
+             'comments': 'No push for an hour: job-status-push.timer is stopped or pvesh fails. systemctl status job-status-push.timer and journalctl -u job-status-push on the node.',
+             'tags': [{'tag': 'component', 'value': 'pve-backup'}]}] -%}
+          {%- endfor -%}
+          {%- for h in pbs_job_hosts -%}
+          {%- set ns.l = ns.l + [
+            {'host': h, 'description': 'PBS: job failed in the last 24h on ' ~ h,
+             'expression': 'last(/' ~ h ~ '/job.pbs.failed24h)>0', 'priority': 3,
+             'comments': 'A backup, verify, GC, prune or sync task failed. Newest failure: item "PBS: newest failure". proxmox-backup-manager task list --all, then task log <upid>. Clears itself once it is more than 24h old.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]},
+            {'host': h, 'description': 'PBS: no successful backup on ' ~ h ~ ' for ' ~ (pbs_backup_stale_seconds // 3600) ~ 'h',
+             'expression': 'last(/' ~ h ~ '/job.pbs.backup.lastok_age)>' ~ pbs_backup_stale_seconds, 'priority': 3,
+             'comments': 'PBS has received no good backup in 36 hours although the PVE jobs run daily. Check the PVE side (Proxmox backup triggers) and the datastore.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]},
+            {'host': h, 'description': 'PBS: no successful garbage collection on ' ~ h ~ ' for ' ~ (pbs_gc_stale_seconds // 86400) ~ ' days',
+             'expression': 'last(/' ~ h ~ '/job.pbs.gc.lastok_age)>' ~ pbs_gc_stale_seconds, 'priority': 2,
+             'comments': 'GC runs weekly (Thursday). Without it deleted backups never free space. Datastore > Garbage Collection in the PBS UI.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]},
+            {'host': h, 'description': 'PBS: job results not reporting on ' ~ h,
+             'expression': 'nodata(/' ~ h ~ '/job.pbs.failed24h,1h)=1', 'priority': 2, 'manual_close': 1,
+             'comments': 'No push for an hour: job-status-push.timer is stopped or proxmox-backup-manager fails.',
+             'tags': [{'tag': 'component', 'value': 'pbs-jobs'}]}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Create the Zabbix objects
+      ansible.builtin.include_tasks: tasks/zabbix-ensure-objects.yml
+
+- name: Deploy the job-status push on the PVE nodes
+  hosts: pve_backup_monitored
+  become: true
+
+  handlers:
+    - name: systemd_daemon_reload
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+  tasks:
+    - name: Install and start the push
+      ansible.builtin.include_tasks: tasks/job-status-push-setup.yml
+      vars:
+        job_mode: pve
+
+- name: Deploy the job-status push on the PBS host
+  hosts: pbs_job_monitored
+  become: true
+
+  handlers:
+    - name: systemd_daemon_reload
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+  tasks:
+    - name: Install and start the push
+      ansible.builtin.include_tasks: tasks/job-status-push-setup.yml
+      vars:
+        job_mode: pbs
