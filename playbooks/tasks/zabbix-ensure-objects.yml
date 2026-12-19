@@ -1,0 +1,173 @@
+---
+# Shared by the zabbix-*-monitoring.yml plays that create plain items and triggers on
+# existing Zabbix hosts (not LLD prototypes). Included from a localhost play that defines
+# zabbix_url and zabbix_api_token.
+#
+# Inputs (set as play vars or include vars):
+#   zbx_items     list of {host, key, name, type, value_type, delay, history, trends, units,
+#                 description, tags, master_key, jsonpath}
+#                 type: 0 Zabbix agent, 2 trapper, 18 dependent. value_type: 0 float, 1 char,
+#                 3 unsigned, 4 text. A dependent item names its master by master_key (same
+#                 host) and reads it with a JSONPath step.
+#   zbx_triggers  list of {host, description, expression, priority, manual_close, comments,
+#                 recovery_expression (optional)}
+#
+# Same conventions as the other *-zabbix-*.yml plays: get-then-create (the token is refused
+# delete, so a bad run is fixed forward), objects found by host name and key, never by id, and
+# no_log on every API call. In --check every create is skipped (uri has no check mode); the
+# lookups still run, and the play reports what it would create.
+
+- name: Look up the Zabbix hosts, their agent interfaces and item keys
+  ansible.builtin.uri: &zbx_host_get
+    url: "{{ zabbix_url }}/api_jsonrpc.php"
+    method: POST
+    body_format: json
+    headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+    body:
+      jsonrpc: "2.0"
+      method: host.get
+      params:
+        output: ["hostid", "host"]
+        filter:
+          host: "{{ (zbx_items + zbx_triggers) | map(attribute='host') | unique | list }}"
+        selectInterfaces: ["interfaceid", "type", "main"]
+        selectItems: ["itemid", "key_"]
+      id: 1
+  register: zbx_hosts
+  check_mode: false
+  no_log: true
+  failed_when: >-
+    zbx_hosts.json.error is defined
+    or (zbx_hosts.json.result | default([]) | length)
+    != ((zbx_items + zbx_triggers) | map(attribute='host') | unique | list | length)
+
+- name: Create the master and plain items where missing
+  ansible.builtin.uri:
+    url: "{{ zabbix_url }}/api_jsonrpc.php"
+    method: POST
+    body_format: json
+    headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+    body:
+      jsonrpc: "2.0"
+      method: item.create
+      params: >-
+        {%- set h = zbx_hosts.json.result | selectattr('host', 'eq', item.host) | first -%}
+        {%- set ifs = h.interfaces | selectattr('type', 'eq', '1') | selectattr('main', 'eq', '1')
+                      | map(attribute='interfaceid') | list -%}
+        {%- set p = {'hostid': h.hostid, 'name': item.name, 'key_': item.key,
+                     'type': item.type, 'value_type': item.value_type,
+                     'history': item.history | default('90d'),
+                     'trends': item.trends | default('0' if item.value_type in [1, 4] else '365d'),
+                     'units': item.units | default(''),
+                     'description': item.description | default(''),
+                     'tags': item.tags | default([])} -%}
+        {%- if item.type == 0 -%}
+        {%- set p = p | combine({'interfaceid': ifs | first, 'delay': item.delay | default('5m')}) -%}
+        {%- endif -%}
+        {{ p }}
+      id: 1
+  loop: "{{ zbx_items | rejectattr('master_key', 'defined') | list }}"
+  loop_control: {label: "{{ item.host }}: {{ item.key }}"}
+  when: >-
+    item.key not in (zbx_hosts.json.result | selectattr('host', 'eq', item.host) | first)['items']
+    | map(attribute='key_') | list
+  register: zbx_item_create
+  no_log: true
+  changed_when: zbx_item_create.json is defined and zbx_item_create.json.result is defined
+  failed_when: zbx_item_create.json is defined and zbx_item_create.json.error is defined
+
+- name: Re-read the hosts (master item ids for dependent items)
+  ansible.builtin.uri: *zbx_host_get
+  register: zbx_hosts2
+  check_mode: false
+  no_log: true
+  failed_when: zbx_hosts2.json.error is defined
+
+- name: Create the dependent items where missing
+  ansible.builtin.uri:
+    url: "{{ zabbix_url }}/api_jsonrpc.php"
+    method: POST
+    body_format: json
+    headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+    body:
+      jsonrpc: "2.0"
+      method: item.create
+      params: >-
+        {%- set h = zbx_hosts2.json.result | selectattr('host', 'eq', item.host) | first -%}
+        {%- set m = h['items'] | selectattr('key_', 'eq', item.master_key) | first -%}
+        {{ {'hostid': h.hostid, 'name': item.name, 'key_': item.key, 'type': 18,
+            'master_itemid': m.itemid, 'value_type': item.value_type,
+            'history': item.history | default('90d'), 'trends': item.trends | default('365d'),
+            'units': item.units | default(''), 'description': item.description | default(''),
+            'tags': item.tags | default([]),
+            'preprocessing': [{'type': '12', 'params': item.jsonpath, 'error_handler': '0',
+                               'error_handler_params': ''}]} }}
+      id: 1
+  loop: "{{ zbx_items | selectattr('master_key', 'defined') | list }}"
+  loop_control: {label: "{{ item.host }}: {{ item.key }}"}
+  when: >-
+    not ansible_check_mode
+    and item.key not in (zbx_hosts2.json.result | selectattr('host', 'eq', item.host) | first)['items']
+    | map(attribute='key_') | list
+  register: zbx_dep_create
+  no_log: true
+  changed_when: zbx_dep_create.json is defined and zbx_dep_create.json.result is defined
+  failed_when: zbx_dep_create.json is defined and zbx_dep_create.json.error is defined
+
+- name: Look for the triggers this play manages
+  ansible.builtin.uri:
+    url: "{{ zabbix_url }}/api_jsonrpc.php"
+    method: POST
+    body_format: json
+    headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+    body:
+      jsonrpc: "2.0"
+      method: trigger.get
+      params:
+        output: ["triggerid", "description"]
+        hostids: "{{ zbx_hosts.json.result | map(attribute='hostid') | list }}"
+        filter:
+          description: "{{ zbx_triggers | map(attribute='description') | list }}"
+      id: 1
+  register: zbx_trigger_lookup
+  check_mode: false
+  no_log: true
+  failed_when: zbx_trigger_lookup.json.error is defined
+
+# The expressions reference the items above, so this is skipped in --check (the items do not
+# exist yet on a first run and trigger.create would be refused).
+- name: Create the triggers where missing
+  ansible.builtin.uri:
+    url: "{{ zabbix_url }}/api_jsonrpc.php"
+    method: POST
+    body_format: json
+    headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+    body:
+      jsonrpc: "2.0"
+      method: trigger.create
+      params: >-
+        {%- set p = {'description': item.description, 'expression': item.expression,
+                     'priority': item.priority, 'manual_close': item.manual_close | default(0),
+                     'comments': item.comments | default(''),
+                     'tags': item.tags | default([{'tag': 'component', 'value': 'alerting-gap'}])} -%}
+        {%- if item.recovery_expression is defined -%}
+        {%- set p = p | combine({'recovery_mode': 1, 'recovery_expression': item.recovery_expression}) -%}
+        {%- endif -%}
+        {{ p }}
+      id: 1
+  loop: "{{ zbx_triggers }}"
+  loop_control: {label: "{{ item.description }}"}
+  when: >-
+    not ansible_check_mode
+    and item.description not in (zbx_trigger_lookup.json.result | map(attribute='description') | list)
+  register: zbx_trigger_create
+  no_log: true
+  changed_when: zbx_trigger_create.json is defined and zbx_trigger_create.json.result is defined
+  failed_when: zbx_trigger_create.json is defined and zbx_trigger_create.json.error is defined
+
+- name: Report what exists and what this run adds
+  ansible.builtin.debug:
+    msg:
+      - "items already present: {{ zbx_items | map(attribute='key') | select('in', zbx_hosts.json.result | map(attribute='items') | flatten | map(attribute='key_') | list) | list | length }} of {{ zbx_items | length }}"
+      - "items missing{{ ' (would be created)' if ansible_check_mode else ' (created)' }}: {{ zbx_items | rejectattr('key', 'in', zbx_hosts.json.result | map(attribute='items') | flatten | map(attribute='key_') | list) | map(attribute='key') | list }}"
+      - "triggers missing{{ ' (would be created)' if ansible_check_mode else ' (created)' }}: {{ zbx_triggers | map(attribute='description') | reject('in', zbx_trigger_lookup.json.result | map(attribute='description') | list) | list }}"

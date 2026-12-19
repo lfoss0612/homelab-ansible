@@ -1,0 +1,344 @@
+---
+# ZFS pool capacity, error counters and scrub freshness in Zabbix.
+#
+# homelab-vault TODO.md, Monitoring "Still open": "ZFS scrub and checksum errors, pool-level
+# capacity". Adds to the pool discovery that playbooks/zabbix-zfs-pool-health-monitoring.yml
+# already created on pbs, pve, pve-ai and pve-router; that play stays the owner of the
+# discovery rule and the pool-state alerts, this one only adds prototypes to the same rule.
+#
+# Why this is needed (Zabbix API, read-only check 2026-12-19): no zpool capacity, error or
+# scrub item exists. The /vm_pool and /rpool filesystem items read about 0% (zvols), and on pbs
+# the datastores share the one backup10tb pool, so per-dataset percent undercounts it
+# (vm_backups 32.6% while the pool is about 47%; the 80% filesystem Warning would fire only
+# near 93% pool use).
+#
+# Host side: scripts/zfs-pool-status.sh -> /usr/local/bin/zfs-pool-status, and one
+# UserParameter file per host:
+#   zfs.pool.capacity[pool]    percent in use                  polled 10m
+#   zfs.pool.errors[pool]      READ+WRITE+CKSUM sum (+1 if data errors), polled 10m
+#   zfs.pool.scrubage[pool]    seconds since the last scrub, polled 1h
+# The agent restarts once per host on first apply (zabbix-agent2.service, a second or two of
+# no data). Both zpool list and zpool status work as the zabbix user.
+#
+# Server side, item and trigger prototypes on the existing "ZFS pool discovery" rule
+# (so a new pool picks them up on the next discovery run, no re-run needed):
+#   "ZFS pool {#POOL} on <host> is over 80% full"      Warning  min(10m) > 80 (OpenZFS slows
+#                                                      sharply past about 80%)
+#   "ZFS pool {#POOL} on <host> is over 90% full"      High
+#   "ZFS pool {#POOL} on <host> has read/write/checksum errors"   Average, last(errors) > 0.
+#                                                      Stays until `zpool clear`, so it is
+#                                                      closed by hand
+#   "ZFS pool {#POOL} on <host> not scrubbed for 45 days"         Warning. Debian's
+#                                                      zfsutils-linux cron scrubs monthly, so
+#                                                      45 days means it stopped. -1 (never
+#                                                      scrubbed) also fires; -2 (resilver,
+#                                                      unparsed) never does
+#   "ZFS pool {#POOL} on <host> capacity/error/scrub data not collected"  Warning, nodata 1h
+#
+# Things this run cannot tell you in advance (a dry run reads Zabbix only, it never runs
+# zpool): whether any pool has already been scrubbed, or is already past 80%. If a pool was
+# never scrubbed, its scrub trigger fires on the first value. That is the finding, not a bug.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-zfs-capacity-scrub-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-zfs-capacity-scrub-monitoring.yml
+
+- name: Install the ZFS status helper and its UserParameters
+  hosts: zfs_monitored
+  become: true
+
+  handlers:
+    - name: restart_zabbix_agent2
+      ansible.builtin.systemd_service:
+        name: zabbix-agent2
+        state: restarted
+
+  tasks:
+    - name: Install the helper script
+      ansible.builtin.copy:
+        src: ../scripts/zfs-pool-status.sh
+        dest: /usr/local/bin/zfs-pool-status
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Publish the UserParameters
+      ansible.builtin.copy:
+        dest: /etc/zabbix/zabbix_agent2.d/zfs-pool-status.conf
+        mode: "0644"
+        owner: root
+        group: root
+        content: |
+          UserParameter=zfs.pool.capacity[*],/usr/local/bin/zfs-pool-status capacity $1
+          UserParameter=zfs.pool.errors[*],/usr/local/bin/zfs-pool-status errors $1
+          UserParameter=zfs.pool.scrubage[*],/usr/local/bin/zfs-pool-status scrub-age $1
+      notify: restart_zabbix_agent2
+
+    - name: Flush handlers so the agent serves the new keys before the prototypes exist
+      ansible.builtin.meta: flush_handlers
+
+- name: Add the capacity, error and scrub prototypes in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    zfs_target_hosts: "{{ groups['zfs_monitored'] | default([]) }}"
+
+    zfs_lld_key: "vfs.dir.get[/proc/spl/kstat/zfs,,,dir,,0]"
+    # {#POOL} starts with "{#", which Jinja reads as a comment opener, so every string that
+    # carries it is !unsafe and only ever inserted whole or through replace().
+    zfs_pool_macro: !unsafe "{#POOL}"
+
+    zfs_item_defs:
+      - key: !unsafe "zfs.pool.capacity[{#POOL}]"
+        name: !unsafe "ZFS pool {#POOL}: capacity used"
+        units: "%"
+        value_type: 3
+        delay: "10m"
+        description: !unsafe "Percent of pool {#POOL} in use (zpool list capacity). Pool level, unlike the filesystem items, which undercount shared pools."
+      - key: !unsafe "zfs.pool.errors[{#POOL}]"
+        name: !unsafe "ZFS pool {#POOL}: read/write/checksum errors"
+        units: ""
+        value_type: 3
+        delay: "10m"
+        description: !unsafe "Sum of the READ, WRITE and CKSUM counters over every vdev in zpool status, plus 1 if status reports data errors. 0 when healthy; sticky until zpool clear."
+      - key: !unsafe "zfs.pool.scrubage[{#POOL}]"
+        name: !unsafe "ZFS pool {#POOL}: seconds since last scrub"
+        units: "s"
+        value_type: 0      # float: the value can be -1 / -2, which unsigned cannot hold
+        delay: "1h"
+        description: !unsafe "Seconds since the last scrub finished. 0 while one runs, -1 never scrubbed, -2 the scan line is a resilver or unparsed."
+
+    # @HOST@ is replaced per host at create time.
+    zfs_trigger_defs:
+      - description: !unsafe "ZFS pool {#POOL} on @HOST@ is over 80% full"
+        expression: !unsafe "min(/@HOST@/zfs.pool.capacity[{#POOL}],10m)>80"
+        priority: 2
+        manual_close: 0
+        comments: "Pool-level use above 80%: OpenZFS slows sharply and fragments past this. Free space or add capacity. Check zfs list -o space on the host."
+      - description: !unsafe "ZFS pool {#POOL} on @HOST@ is over 90% full"
+        expression: !unsafe "min(/@HOST@/zfs.pool.capacity[{#POOL}],10m)>90"
+        priority: 4
+        manual_close: 0
+        comments: "Pool-level use above 90%: writes will fail soon (a full ZFS pool is hard to recover). Act now."
+      - description: !unsafe "ZFS pool {#POOL} on @HOST@ has read/write/checksum errors"
+        expression: !unsafe "last(/@HOST@/zfs.pool.errors[{#POOL}])>0"
+        priority: 3
+        manual_close: 1
+        comments: "zpool status -v on the host shows which vdev and, for data errors, which files. Check SMART on the disk, then zpool clear once dealt with; the trigger stays until the counters are cleared and does not self-heal."
+      - description: !unsafe "ZFS pool {#POOL} on @HOST@ not scrubbed for 45 days"
+        expression: !unsafe "last(/@HOST@/zfs.pool.scrubage[{#POOL}])>3888000 or last(/@HOST@/zfs.pool.scrubage[{#POOL}])=-1"
+        priority: 2
+        manual_close: 0
+        comments: "No scrub finished in 45 days (or ever: value -1). Debian's zfsutils-linux cron job scrubs monthly, so something stopped it. Start one with zpool scrub on the host and check /etc/cron.d/zfsutils-linux."
+      - description: !unsafe "ZFS pool {#POOL} on @HOST@ capacity, error or scrub data not collected"
+        expression: !unsafe "nodata(/@HOST@/zfs.pool.capacity[{#POOL}],1h)=1"
+        priority: 2
+        manual_close: 1
+        comments: "No capacity value for an hour: zpool is hanging (a suspended pool), the agent is down, or /etc/zabbix/zabbix_agent2.d/zfs-pool-status.conf is missing. The pool-state trigger reports a suspended pool at High."
+
+  tasks:
+    - name: Assert the inventory group exists
+      ansible.builtin.assert:
+        that: zfs_target_hosts | length > 0
+        fail_msg: "[zfs_monitored] is empty or missing from the inventory."
+
+    - name: Look up the Zabbix hosts and their agent interfaces
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: host.get
+          params:
+            output: ["hostid", "host"]
+            filter: {host: "{{ zfs_target_hosts }}"}
+            selectInterfaces: ["interfaceid", "type", "main"]
+          id: 1
+      register: host_lookup
+      check_mode: false
+      no_log: true
+      failed_when: >-
+        host_lookup.json.error is defined
+        or (host_lookup.json.result | default([]) | length) != (zfs_target_hosts | length)
+
+    - name: Find the pool discovery rules (created by zabbix-zfs-pool-health-monitoring.yml)
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: discoveryrule.get
+          params:
+            output: ["itemid", "hostid", "key_"]
+            hostids: "{{ host_lookup.json.result | map(attribute='hostid') | list }}"
+            filter: {key_: ["{{ zfs_lld_key }}"]}
+          id: 1
+      register: lld_lookup
+      check_mode: false
+      no_log: true
+      failed_when: lld_lookup.json.error is defined
+
+    - name: Build one record per host with its rule id and interface
+      ansible.builtin.set_fact:
+        zfs_rules: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in host_lookup.json.result -%}
+          {%- set r = lld_lookup.json.result | selectattr('hostid', 'eq', h.hostid) | map(attribute='itemid') | list -%}
+          {%- set ifs = h.interfaces | selectattr('type', 'eq', '1') | selectattr('main', 'eq', '1')
+                        | map(attribute='interfaceid') | list -%}
+          {%- if r and ifs -%}
+          {%- set ns.l = ns.l + [{'host': h.host, 'hostid': h.hostid, 'interfaceid': ifs | first, 'ruleid': r | first}] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Assert every host has the discovery rule
+      ansible.builtin.assert:
+        that: zfs_rules | length == zfs_target_hosts | length
+        fail_msg: >-
+          Pool discovery rule missing on
+          {{ zfs_target_hosts | difference(zfs_rules | map(attribute='host') | list) }}.
+          Run playbooks/zabbix-zfs-pool-health-monitoring.yml first.
+
+    - name: Look for existing capacity, error and scrub item prototypes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: itemprototype.get
+          params:
+            output: ["itemid", "hostid", "key_"]
+            discoveryids: "{{ zfs_rules | map(attribute='ruleid') | list }}"
+            search: {key_: "zfs.pool."}
+          id: 1
+      register: proto_lookup
+      check_mode: false
+      no_log: true
+      failed_when: proto_lookup.json.error is defined
+
+    - name: Create the item prototypes where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: itemprototype.create
+          params:
+            ruleid: "{{ item.0.ruleid }}"
+            hostid: "{{ item.0.hostid }}"
+            interfaceid: "{{ item.0.interfaceid }}"
+            name: "{{ item.1.name }}"
+            key_: "{{ item.1.key }}"
+            type: 0
+            value_type: "{{ item.1.value_type }}"
+            units: "{{ item.1.units }}"
+            delay: "{{ item.1.delay }}"
+            history: "90d"
+            trends: "365d"
+            description: "{{ item.1.description }}"
+            tags:
+              - {tag: "component", value: "zfs"}
+              - {tag: "pool", value: "{{ zfs_pool_macro }}"}
+          id: 1
+      loop: "{{ zfs_rules | product(zfs_item_defs) | list }}"
+      loop_control: {label: "{{ item.0.host }}: {{ item.1.key }}"}
+      when: >-
+        item.1.key
+        not in (proto_lookup.json.result | selectattr('hostid', 'eq', item.0.hostid) | map(attribute='key_') | list)
+      register: proto_create
+      no_log: true
+      changed_when: proto_create.json is defined and proto_create.json.result is defined
+      failed_when: proto_create.json is defined and proto_create.json.error is defined
+
+    - name: Look for existing trigger prototypes of this play
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.get
+          params:
+            output: ["triggerid", "description"]
+            discoveryids: "{{ zfs_rules | map(attribute='ruleid') | list }}"
+            search: {description: "ZFS pool"}
+          id: 1
+      register: tproto_lookup
+      check_mode: false
+      no_log: true
+      failed_when: tproto_lookup.json.error is defined
+
+    # The trigger prototypes reference the item prototypes above, so they are created only on a
+    # real run (uri is skipped in --check anyway).
+    - name: Create the trigger prototypes where missing
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: triggerprototype.create
+          params:
+            description: "{{ item.1.description | replace('@HOST@', item.0.host) }}"
+            expression: "{{ item.1.expression | replace('@HOST@', item.0.host) }}"
+            priority: "{{ item.1.priority }}"
+            manual_close: "{{ item.1.manual_close }}"
+            comments: "{{ item.1.comments }}"
+            tags:
+              - {tag: "component", value: "zfs"}
+              - {tag: "pool", value: "{{ zfs_pool_macro }}"}
+          id: 1
+      loop: "{{ zfs_rules | product(zfs_trigger_defs) | list }}"
+      loop_control:
+        label: "{{ item.0.host }}: {{ item.1.description | replace('@HOST@', item.0.host) }}"
+      when: >-
+        not ansible_check_mode
+        and (item.1.description | replace('@HOST@', item.0.host))
+        not in (tproto_lookup.json.result | map(attribute='description') | list)
+      no_log: true
+      register: tproto_create
+      changed_when: tproto_create.json is defined and tproto_create.json.result is defined
+      failed_when: tproto_create.json is defined and tproto_create.json.error is defined
+
+    - name: Queue "Execute now" for the discovery rules so values appear within minutes
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers: {Authorization: "Bearer {{ zabbix_api_token }}"}
+        body:
+          jsonrpc: "2.0"
+          method: task.create
+          params: >-
+            {%- set ns = namespace(l=[]) -%}
+            {%- for r in zfs_rules -%}
+            {%- set ns.l = ns.l + [{'type': 6, 'request': {'itemid': r.ruleid}}] -%}
+            {%- endfor -%}
+            {{ ns.l }}
+          id: 1
+      when: not ansible_check_mode
+      no_log: true
+      changed_when: true
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "hosts with a discovery rule: {{ zfs_rules | map(attribute='host') | list }}"
+          - "item prototypes{{ ' that would be created' if ansible_check_mode else ' created' }}: {{ proto_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | length }}"
+          - "existing zfs.pool.* item prototypes: {{ proto_lookup.json.result | length }}"
+          - "existing trigger prototypes matching 'ZFS pool': {{ tproto_lookup.json.result | map(attribute='description') | list }}"

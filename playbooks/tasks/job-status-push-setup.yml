@@ -1,0 +1,79 @@
+---
+# Install the job-status push (scripts/job-status-push.sh) with its service and 15 minute timer.
+# Included by playbooks/zabbix-job-status-monitoring.yml with job_mode set to pve or pbs.
+
+- name: Ensure zabbix_sender is installed
+  ansible.builtin.apt:
+    name: zabbix-sender
+    state: present
+    cache_valid_time: 3600
+
+- name: Install the push script
+  ansible.builtin.copy:
+    src: ../scripts/job-status-push.sh
+    dest: /usr/local/bin/job-status-push
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Install the service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/job-status-push.service
+    mode: "0644"
+    owner: root
+    group: root
+    content: |
+      [Unit]
+      Description=Push Proxmox {{ job_mode | upper }} job results to Zabbix
+
+      [Service]
+      Type=oneshot
+      Environment="ZABBIX_SERVER={{ oom_zabbix_server | default('10.0.5.9') }}"
+      Environment="ZABBIX_PORT=10051"
+      ExecStart=/usr/local/bin/job-status-push {{ job_mode }}
+      StandardOutput=journal
+      StandardError=journal
+  notify: systemd_daemon_reload
+
+- name: Install the timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/job-status-push.timer
+    mode: "0644"
+    owner: root
+    group: root
+    content: |
+      [Unit]
+      Description=Push Proxmox {{ job_mode | upper }} job results to Zabbix every 15 minutes
+
+      [Timer]
+      OnBootSec=3min
+      OnUnitActiveSec=15min
+      AccuracySec=30s
+
+      [Install]
+      WantedBy=timers.target
+  notify: systemd_daemon_reload
+
+- name: Reload systemd so the units exist before they are enabled
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the timer
+  ansible.builtin.systemd_service:
+    name: job-status-push.timer
+    enabled: true
+    state: started
+
+- name: Run one push now so values appear without waiting
+  # lint-check-mode: ignore (pushes values to Zabbix; not for a dry run)
+  ansible.builtin.command: /usr/local/bin/job-status-push {{ job_mode }}
+  environment:
+    ZABBIX_SERVER: "{{ oom_zabbix_server | default('10.0.5.9') }}"
+    ZABBIX_PORT: "10051"
+  register: job_status_first
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Show the first push
+  ansible.builtin.debug:
+    msg: "{{ job_status_first.stderr_lines | default([]) }}"
+  when: not ansible_check_mode

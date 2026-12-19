@@ -1,0 +1,103 @@
+---
+# Alert before a TLS certificate expires.
+#
+# homelab-vault TODO.md, Monitoring "Still open": "TLS certificate expiry". As of 2026-12-19
+# nothing in Zabbix reads a certificate (Zabbix API, read-only check).
+#
+# Mechanism: the agent 2 native key web.certificate.get[host,port,ip], no scripting, polled
+# by the Zabbix server's own agent (zabbix.home.lan) so every check starts from one place.
+# Each endpoint gets
+#   tls.cert.raw[<name>]       text, 6h   the JSON the key returns (kept short, 7d history)
+#   tls.cert.notafter[<name>]  unsigned   dependent item, JSONPath $.x509.not_after.timestamp
+# and three triggers:
+#   "TLS certificate <name> expires in under 30 days"  Warning
+#   "TLS certificate <name> expires in under 14 days"  Average (Telegram fires from Warning up,
+#                                                       so both notify; the second is the
+#                                                       "you ignored the first one" escalation)
+#   "TLS certificate <name> check not reporting"       Warning, nodata 24h
+#
+# Endpoints, probed with openssl on 2026-12-19 (expiry as seen then):
+#   internal CA wildcard *.home.lan (Home LAN Internal CA), notAfter 2027-02-21, i.e. 64 days.
+#   It sits on four listeners that can each be renewed separately: pve, pve-ai and pve-router
+#   :8006, and the HAProxy frontend on 10.0.3.1:443. The 30 day Warning therefore fires on
+#   2027-01-22, the first alert this play will ever send.
+#   public Let's Encrypt wildcard *.fosshomelab.duckdns.org on OPNsense 10.0.5.1:8443,
+#   notAfter 2027-03-12 (ACME renews it, so this watches the renewal working).
+# Deliberately not watched: PBS :8007 and PDM :8443 (self-signed, valid to the year 3025), the
+# Zabbix web UI (plain HTTP on 10.0.5.9:80). The Home LAN Internal CA root itself is not
+# a listener; add its notAfter by hand when known.
+#
+# Each endpoint is a {name, host, port, ip} entry in tls_endpoints below. host is the SNI
+# name sent in the handshake, ip is where to connect.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-tls-cert-expiry-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-tls-cert-expiry-monitoring.yml
+
+- name: Create the TLS certificate items and triggers in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    tls_check_host: "zabbix.home.lan"
+    tls_warn_days: 30
+    tls_crit_days: 14
+
+    tls_endpoints:
+      - {name: "pve-8006", host: "pve.home.lan", port: 8006, ip: "10.0.5.4"}
+      - {name: "pve-ai-8006", host: "pve-ai.home.lan", port: 8006, ip: "10.0.5.3"}
+      - {name: "pve-router-8006", host: "pve-router.home.lan", port: 8006, ip: "10.0.5.2"}
+      - {name: "haproxy-443", host: "opnsense.home.lan", port: 443, ip: "10.0.3.1"}
+      - {name: "opnsense-le-8443", host: "opnsense.fosshomelab.duckdns.org", port: 8443, ip: "10.0.5.1"}
+
+  tasks:
+    - name: Build the item and trigger lists
+      ansible.builtin.set_fact:
+        zbx_items: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for e in tls_endpoints -%}
+          {%- set raw = 'web.certificate.get[' ~ e.host ~ ',' ~ e.port ~ ',' ~ e.ip ~ ']' -%}
+          {%- set ns.l = ns.l + [
+            {'host': tls_check_host, 'key': raw, 'name': 'TLS ' ~ e.name ~ ': certificate (raw)',
+             'type': 0, 'value_type': 4, 'delay': '6h', 'history': '7d',
+             'description': 'Certificate presented by ' ~ e.host ~ ':' ~ e.port ~ ' (connecting to ' ~ e.ip ~ '), JSON from the agent web.certificate.get key. Master of the not-after item.',
+             'tags': [{'tag': 'component', 'value': 'tls'}, {'tag': 'endpoint', 'value': e.name}]},
+            {'host': tls_check_host, 'key': 'tls.cert.notafter[' ~ e.name ~ ']',
+             'name': 'TLS ' ~ e.name ~ ': not valid after', 'type': 18, 'value_type': 3,
+             'units': 'unixtime', 'master_key': raw, 'jsonpath': '$.x509.not_after.timestamp',
+             'description': 'Expiry of the certificate on ' ~ e.name ~ ' as a unix time.',
+             'tags': [{'tag': 'component', 'value': 'tls'}, {'tag': 'endpoint', 'value': e.name}]}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+        zbx_triggers: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for e in tls_endpoints -%}
+          {%- set k = '/' ~ tls_check_host ~ '/tls.cert.notafter[' ~ e.name ~ ']' -%}
+          {%- set ns.l = ns.l + [
+            {'host': tls_check_host,
+             'description': 'TLS certificate ' ~ e.name ~ ' expires in under ' ~ tls_warn_days ~ ' days',
+             'expression': 'last(' ~ k ~ ')-now()<' ~ (tls_warn_days * 86400),
+             'priority': 2, 'manual_close': 0,
+             'comments': 'Certificate on ' ~ e.host ~ ':' ~ e.port ~ ' (' ~ e.ip ~ '). *.home.lan leafs come from the Home LAN Internal CA, the duckdns wildcard from Lets Encrypt (see homelab-vault Network/opnsense.md). If it is already renewed on the host, the item refreshes within 6 hours.',
+             'tags': [{'tag': 'component', 'value': 'tls'}, {'tag': 'endpoint', 'value': e.name}]},
+            {'host': tls_check_host,
+             'description': 'TLS certificate ' ~ e.name ~ ' expires in under ' ~ tls_crit_days ~ ' days',
+             'expression': 'last(' ~ k ~ ')-now()<' ~ (tls_crit_days * 86400),
+             'priority': 3, 'manual_close': 0,
+             'comments': 'Escalation of the ' ~ tls_warn_days ~ ' day warning for ' ~ e.name ~ ': renew now.',
+             'tags': [{'tag': 'component', 'value': 'tls'}, {'tag': 'endpoint', 'value': e.name}]},
+            {'host': tls_check_host,
+             'description': 'TLS certificate check for ' ~ e.name ~ ' not reporting',
+             'expression': 'nodata(' ~ k ~ ',24h)=1',
+             'priority': 2, 'manual_close': 1,
+             'comments': 'No expiry value for 24 hours: the endpoint is unreachable from zabbix.home.lan, presents no certificate, or the agent key is unsupported. Check the item in Latest data.',
+             'tags': [{'tag': 'component', 'value': 'tls'}, {'tag': 'endpoint', 'value': e.name}]}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Create the Zabbix objects
+      ansible.builtin.include_tasks: tasks/zabbix-ensure-objects.yml

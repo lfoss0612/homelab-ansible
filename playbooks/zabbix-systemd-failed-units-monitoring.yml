@@ -1,0 +1,108 @@
+---
+# Alert when a host has failed systemd units (fleet-wide).
+#
+# homelab-vault TODO.md, Monitoring "Still open": "Failed systemd units fleet-wide". As of
+# 2026-12-19 there is no systemd.* item or trigger on any host (Zabbix API, read-only check).
+#
+# Mechanism: a UserParameter around `systemctl list-units --state=failed`, not the stock
+# "Systemd by Zabbix agent 2" template. All 15 hosts already report agent 7.4.16, but the
+# stock template discovers every unit (hundreds of items per host, each its own D-Bus call)
+# to answer a question one count answers. The count runs as the unprivileged zabbix user.
+#
+#   systemd.failed.count   unsigned   5m   number of units in the failed state
+#   systemd.failed.list    text       5m   their names, space separated
+#
+# Triggers per host (Average, so Telegram fires at Warning and above):
+#   "Systemd: failed unit(s) on <host>"             min(count, 15m) > 0   (a unit that flaps
+#                                                   or is restarted by hand within 15 m
+#                                                   does not page)
+#   "Systemd: failed-unit check not reporting ..."  nodata 1h (Warning): the agent answers but
+#                                                   the key is unsupported, or the host is gone
+#
+# Not covered: the 3 k8s nodes (k8s-master, k8s-worker, k8s-worker-2). Their agent is the
+# cattle-monitoring-system DaemonSet pod, which cannot see the host's systemd (see
+# playbooks/os-update-status-monitor.yml). They stay open; the stock template would need the
+# host D-Bus socket mounted into that pod, a security-posture decision this play does not make.
+# opnsense is API-managed (FreeBSD, no systemd).
+#
+# EXPECT ONE PROBLEM ON FIRST APPLY: probe failed-units on 2026-12-19 showed omv.home.lan has
+# filebrowser-pod.service failed; every other host reports none. The trigger will fire on omv
+# 15 minutes after the first value. That is the monitor working, not a bug here.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-systemd-failed-units-monitoring.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-systemd-failed-units-monitoring.yml
+
+- name: Publish the failed-units UserParameters (native agent2 hosts)
+  hosts: "all:!api_managed:!k8s"
+  become: true
+
+  handlers:
+    - name: restart_zabbix_agent2
+      ansible.builtin.systemd_service:
+        name: zabbix-agent2
+        state: restarted
+
+  tasks:
+    - name: Publish the UserParameters
+      ansible.builtin.copy:
+        dest: /etc/zabbix/zabbix_agent2.d/systemd-failed.conf
+        mode: "0644"
+        owner: root
+        group: root
+        content: |
+          UserParameter=systemd.failed.count,systemctl list-units --state=failed --no-legend --plain --no-pager | wc -l
+          UserParameter=systemd.failed.list,systemctl list-units --state=failed --no-legend --plain --no-pager | cut -d' ' -f1 | paste -sd' ' -
+      notify: restart_zabbix_agent2
+
+    - name: Flush handlers so the agent serves the new keys before the Zabbix side is built
+      ansible.builtin.meta: flush_handlers
+
+- name: Create the failed-units items and triggers in Zabbix
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    # Vaulted in host_vars/zabbix.home.lan.yml, read via hostvars.
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+
+    sysd_hosts: "{{ groups['all'] | difference(groups['api_managed'] | default([])) | difference(groups['k8s'] | default([])) | sort }}"
+
+  tasks:
+    - name: Build the item and trigger lists
+      ansible.builtin.set_fact:
+        zbx_items: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in sysd_hosts -%}
+          {%- set ns.l = ns.l + [
+            {'host': h, 'key': 'systemd.failed.count', 'name': 'Systemd: failed units', 'type': 0,
+             'value_type': 3, 'delay': '5m',
+             'description': 'Number of systemd units in the failed state (systemctl list-units --state=failed). UserParameter from homelab-ansible playbooks/zabbix-systemd-failed-units-monitoring.yml.',
+             'tags': [{'tag': 'component', 'value': 'systemd'}]},
+            {'host': h, 'key': 'systemd.failed.list', 'name': 'Systemd: failed unit names', 'type': 0,
+             'value_type': 4, 'delay': '5m',
+             'description': 'Names of the failed units, space separated. Empty when none.',
+             'tags': [{'tag': 'component', 'value': 'systemd'}]}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+        zbx_triggers: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for h in sysd_hosts -%}
+          {%- set ns.l = ns.l + [
+            {'host': h, 'description': 'Systemd: failed unit(s) on ' ~ h,
+             'expression': 'min(/' ~ h ~ '/systemd.failed.count,15m)>0',
+             'priority': 3, 'manual_close': 1,
+             'comments': 'Units in the failed state: see the "Systemd: failed unit names" item (latest value). On the host: systemctl --failed, then journalctl -u <unit> -b. Clears by itself once nothing is failed; systemctl reset-failed <unit> clears a unit you have judged harmless.',
+             'tags': [{'tag': 'component', 'value': 'systemd'}]},
+            {'host': h, 'description': 'Systemd: failed-unit check not reporting on ' ~ h,
+             'expression': 'nodata(/' ~ h ~ '/systemd.failed.count,1h)=1',
+             'priority': 2, 'manual_close': 1,
+             'comments': 'No systemd.failed.count value for an hour: the agent is down, or the UserParameter file /etc/zabbix/zabbix_agent2.d/systemd-failed.conf is missing. Re-run playbooks/zabbix-systemd-failed-units-monitoring.yml.',
+             'tags': [{'tag': 'component', 'value': 'systemd'}]}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Create the Zabbix objects
+      ansible.builtin.include_tasks: tasks/zabbix-ensure-objects.yml
