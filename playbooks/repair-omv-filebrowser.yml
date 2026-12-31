@@ -1,0 +1,88 @@
+---
+# Bring OMV's FileBrowser pod back after an unclean shutdown of omv.
+#
+# When omv loses power (or its hypervisor hangs), Podman can be left with a container that exists
+# only in storage. The quadlet then fails with 'the container name "filebrowser-infra" is already
+# in use' and systemd stops retrying (seen 2026-12-31 after the pve NVMe hangs). Re-runnable: it
+# does nothing when filebrowser-pod.service is already active.
+#
+# Only storage-only leftovers (listed by `podman ps --external` but not by `podman ps`) whose name
+# starts with "filebrowser" are removed. Containers Podman still manages, and all data and
+# configuration (/var/lib/filebrowser), are left alone. The pod is restarted, never the app unit
+# alone: the quadlet binds the app to the pod.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/repair-omv-filebrowser.yml           # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/repair-omv-filebrowser.yml
+
+- name: Repair the FileBrowser pod on omv
+  hosts: omv.home.lan
+  become: true
+  vars:
+    filebrowser_pod_unit: filebrowser-pod.service
+    filebrowser_port: 3670
+
+  tasks:
+    - name: Read the pod unit state
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ filebrowser_pod_unit }}"]
+      register: filebrowser_active
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: List containers Podman manages
+      ansible.builtin.command:
+        argv: [podman, ps, --all, --format, json]
+      register: filebrowser_managed
+      changed_when: false
+      check_mode: false
+
+    - name: List containers including storage-only ones
+      ansible.builtin.command:
+        argv: [podman, ps, --all, --external, --format, json]
+      register: filebrowser_external
+      changed_when: false
+      check_mode: false
+
+    - name: Work out the stale FileBrowser containers
+      ansible.builtin.set_fact:
+        filebrowser_stale: >-
+          {{ (filebrowser_external.stdout | from_json | map(attribute='Names') | flatten)
+             | difference(filebrowser_managed.stdout | from_json | map(attribute='Names') | flatten)
+             | select('match', '^filebrowser') | list }}
+
+    - name: Report what was found
+      ansible.builtin.debug:
+        msg: >-
+          {{ filebrowser_pod_unit }} is {{ filebrowser_active.stdout }};
+          stale containers: {{ filebrowser_stale | join(', ') | default('none', true) }}.
+
+    - name: Repair
+      when: filebrowser_active.stdout != 'active'
+      block:
+        - name: Remove the stale containers from Podman storage
+          ansible.builtin.command:
+            argv: [podman, rm, --storage, "{{ item }}"]
+          loop: "{{ filebrowser_stale }}"
+          changed_when: true
+
+        - name: Clear the unit's start limit
+          ansible.builtin.command:
+            argv: [systemctl, reset-failed, "{{ filebrowser_pod_unit }}"]
+          changed_when: true
+          failed_when: false
+
+        - name: Restart the pod
+          ansible.builtin.systemd_service:
+            name: "{{ filebrowser_pod_unit }}"
+            state: restarted
+
+    - name: Check that FileBrowser answers
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ filebrowser_port }}/"
+      register: filebrowser_http
+      until: filebrowser_http.status | default(0) == 200
+      retries: 12
+      delay: 5
+      when: not ansible_check_mode
