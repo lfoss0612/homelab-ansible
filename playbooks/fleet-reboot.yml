@@ -319,7 +319,7 @@
 
         - name: Every one must be stopped
           ansible.builtin.assert:
-            that: reboot_k8s_qm.results | rejectattr('stdout', 'search', 'status: stopped') | list | length == 0
+            that: "reboot_k8s_qm.results | rejectattr('stdout', 'search', 'status: stopped') | list | length == 0"
             fail_msg: >-
               A Kubernetes guest on {{ inventory_hostname }} is not stopped
               ({{ reboot_k8s_qm.results | map(attribute='stdout') | map('trim') | join(', ') }}).
