@@ -1,0 +1,83 @@
+---
+# Add pcie_port_pm=off to pve's kernel command line: a test for the recurring NVMe drops in which
+# both drives stop answering at once and the host hangs (homelab-vault, 2026-12 onwards). It stops
+# the kernel power-managing PCIe ports. It is a test, not a confirmed fix.
+#
+# pve boots with GRUB through proxmox-boot-tool, so the option goes in its own drop-in under
+# /etc/default/grub.d/ (the existing GRUB_CMDLINE_LINUX_DEFAULT is appended to, not rewritten) and
+# the ESPs are refreshed. THIS DOES NOT REBOOT: the option takes effect at pve's next boot,
+# including a power-cycle after a hang. Run it soon after a boot, not while pve is about to hang,
+# because the refresh writes to the ESPs on the NVMe drives.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-pcie-port-pm-off.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-pcie-port-pm-off.yml
+# Undo (also takes effect at the next boot): add -e rollback=true
+
+- name: Set pcie_port_pm=off on pve's kernel command line
+  hosts: pve.home.lan
+  become: true
+  vars:
+    pve_port_pm_dropin: /etc/default/grub.d/zz-pcie-port-pm.cfg
+    pve_port_pm_remove: "{{ rollback | default(false) | bool }}"
+
+  tasks:
+    - name: Read the running kernel command line
+      ansible.builtin.command: cat /proc/cmdline
+      register: pve_port_pm_cmdline
+      changed_when: false
+      check_mode: false
+
+    - name: Refuse unless pve boots with GRUB
+      # GRUB adds BOOT_IMAGE=; systemd-boot reads /etc/kernel/cmdline and ignores grub.d.
+      ansible.builtin.assert:
+        that: "'BOOT_IMAGE=' in pve_port_pm_cmdline.stdout"
+        fail_msg: >-
+          {{ inventory_hostname }} does not look GRUB-booted
+          ({{ pve_port_pm_cmdline.stdout }}). Nothing was changed.
+
+    - name: Write the GRUB drop-in
+      when: not pve_port_pm_remove | bool
+      ansible.builtin.copy:
+        dest: "{{ pve_port_pm_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-pcie-port-pm-off.yml
+          GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT pcie_port_pm=off"
+      register: pve_port_pm_written
+
+    - name: Remove the GRUB drop-in
+      when: pve_port_pm_remove | bool
+      ansible.builtin.file:
+        path: "{{ pve_port_pm_dropin }}"
+        state: absent
+      register: pve_port_pm_removed
+
+    - name: Copy the new command line to the ESPs
+      # Also run when an earlier run changed the file but failed before refreshing.
+      ansible.builtin.command: proxmox-boot-tool refresh
+      changed_when: pve_port_pm_written is changed or pve_port_pm_removed is changed
+
+    - name: Generate the GRUB config to check what the next boot will use
+      ansible.builtin.command: grub-mkconfig
+      register: pve_port_pm_grubcfg
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Check the generated config
+      ansible.builtin.assert:
+        that: "('pcie_port_pm=off' in pve_port_pm_grubcfg.stdout) != (pve_port_pm_remove | bool)"
+        fail_msg: >-
+          The generated GRUB config {{ 'still has' if pve_port_pm_remove | bool else 'lacks' }}
+          pcie_port_pm=off. Check /etc/default/grub and /etc/default/grub.d/ before rebooting.
+      when: not ansible_check_mode
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          Running now: {{ 'with' if 'pcie_port_pm=off' in pve_port_pm_cmdline.stdout else 'without' }}
+          pcie_port_pm=off.
+          {{ 'Dry run, nothing changed.' if ansible_check_mode else
+             'The next boot will run ' ~ ('without' if pve_port_pm_remove | bool else 'with') ~ ' it.' }}
