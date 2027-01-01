@@ -16,6 +16,7 @@ a third, differently-shaped case: no OS account at all, just a read-only API key
 | **Key auth, password locked** | Claude Code's shell calls have no TTY, so a password prompt cannot be answered. Every workaround (`sshpass`, a password in a file) writes the credential into the session transcript. Matches the keys-only convention from `ansible-user.yml`. |
 | **Not in `sudo`/`wheel`** | The only escalation is a scoped rule permitting Ansible as the `ansible` user. No direct root on cockpit. |
 | **`from=` on the key** | Restricts the key to the workstation it is used from. |
+| **Cloud backup key (2027-01-01)** | A second key, `keys/claude_cloud_ed25519.pub`, lets a cloud Claude session reach cockpit when the desktop is down. It goes over Tailscale through the OPNsense subnet router, which advertises only `10.0.5.10/32`; the tailnet policy allows only `tag:cloud` to `10.0.5.10:22`. The key is pinned with `from=` (Tailscale range and OPNsense), `restrict,pty`, and has the same wrapper-only power as the desktop key. The private half exists only in the cloud environment's variables. Revoke with `claude_cloud_key_enabled: false`. |
 | **Defined in git** | Access is reproducible and reviewable, and survives a cockpit rebuild. |
 
 ### What the grant actually allows
