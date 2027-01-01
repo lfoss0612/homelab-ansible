@@ -2,16 +2,20 @@
 # Read-only `claude` login on every SSH-managed host, reachable only by jumping through cockpit.
 #
 # Lester, 2027-01-01: the claude user should get an SSH session on all hosts for read-only
-# commands; Ansible stays for changes. A cloud (or desktop) session runs
-#   ssh -J claude@10.0.5.10 claude@<host>
-# and the host sees the connection come from cockpit (10.0.5.10). The cloud key
-# (keys/claude_cloud_ed25519.pub) is the only key this play installs, and it is limited to
-# cockpit's address, so no other machine can use it here. No sudo, no ansible group, no root.
+# commands; Ansible stays for changes. Two paths, two keys:
+#  1. desktop: Claude Code on the desktop ssh's straight to each host with keys/claude_ed25519.pub,
+#     accepted only from the workstation VLAN (from="10.10.5.0/24").
+#  2. cloud: over Tailscale to cockpit, then `ssh -J claude@10.0.5.10 claude@<host>` with
+#     keys/claude_cloud_ed25519.pub, accepted only from cockpit (from="10.0.5.10").
+# Separate keys so either can be revoked alone and each is pinned to its own source.
+# No sudo, no ansible group, no root.
 # Read plane: adm + systemd-journal (logs), like the common role gives claude and openclaw.
 #
-# Not touched: cockpit (claude-user.yml), zabbix and pbs (their own plays, which keep the desktop
-# key), desktop (its claude is the Remote Control identity), api_managed appliances.
-# Existing keys on a host are kept (non-exclusive); only this key line is added or updated.
+# Out on purpose: cockpit (claude-user.yml, it is the jump host and carries both keys), zabbix and
+# pbs (their own plays, which now install both keys too), desktop (its claude is the Remote Control
+# identity, and it is the source of path 1), opnsense and litellm (api_managed appliances: no
+# shell login by design). haos is not in the inventory at all.
+# Existing keys on a host are kept (non-exclusive); only these two key lines are added or updated.
 #
 # Usage: --check --diff first, then apply; limit with -e claude_fleet_hosts=<host> (wrapper allow-list).
 # Revoke: set claude_fleet_enabled=false and run again, or
@@ -26,6 +30,8 @@
   vars:
     claude_user: claude
     claude_fleet_enabled: true
+    claude_desktop_pubkey_path: "{{ playbook_dir }}/../../keys/claude_ed25519.pub"
+    claude_desktop_from: "10.10.5.0/24"
     claude_fleet_pubkey_path: "{{ playbook_dir }}/../../keys/claude_cloud_ed25519.pub"
     claude_fleet_from: "10.0.5.10"
     claude_fleet_groups: [adm, systemd-journal]
@@ -55,6 +61,14 @@
         group: "{{ claude_user }}"
         mode: "0700"
       when: claude_fleet_enabled | bool
+
+    - name: Trust the desktop key, only from the workstation VLAN
+      ansible.posix.authorized_key:
+        user: "{{ claude_user }}"
+        state: "{{ 'present' if claude_fleet_enabled | bool else 'absent' }}"
+        key: "{{ lookup('file', claude_desktop_pubkey_path) }}"
+        key_options: 'from="{{ claude_desktop_from }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc'
+        exclusive: false
 
     - name: Trust the cloud key, only from cockpit
       ansible.posix.authorized_key:
