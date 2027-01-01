@@ -30,6 +30,11 @@
     # change doesn't repeat this — desktop is the only host on this VLAN,
     # so the practical exposure is the same as pinning the single IP.
     claude_key_from: "10.10.5.0/24"
+    # Cloud backup key: keys/claude_cloud_ed25519.pub. Its private half lives only in the cloud
+    # environment's variables. Remove the key by setting claude_cloud_key_enabled to false.
+    claude_cloud_key_enabled: true
+    claude_cloud_pubkey_path: "{{ playbook_dir }}/../../keys/claude_cloud_ed25519.pub"
+    claude_cloud_key_from: "100.64.0.0/10,10.0.5.1"
     # Exactly these supplementary groups (append: false below). Not `ansible`: membership made
     # /opt/ansible (group-writable checkout) writable, so claude could edit a playbook and run it.
     # /opt/ansible is world-readable, so reading needs no group. adm/systemd-journal = log
@@ -91,17 +96,25 @@
         group: "{{ claude_user }}"
         mode: "0700"
 
-    - name: Install authorized key for claude
-      ansible.posix.authorized_key:
-        user: "{{ claude_user }}"
-        state: present
-        key: "{{ lookup('file', claude_pubkey_path) }}"
-        # Combine source IP restrictions with SSH security restrictions:
-        # from="..." = limit to workstation VLAN (10.10.5.0/24)
-        # no-port-forwarding, no-X11-forwarding, no-agent-forwarding, no-user-rc =
-        #   prevent escalation and unauthorized access methods
-        key_options: "{{ ('from=\"' ~ claude_key_from ~ '\"') if claude_key_from else '' }},no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc"
-        exclusive: true
+    # One file, two keys, written whole so it stays idempotent (two `authorized_key` tasks with
+    # exclusive: true would remove each other's key on every run). Same effect as exclusive: any
+    # other line in the file is removed.
+    #  - desktop key: from=workstation VLAN, plus no-port-forwarding/X11/agent/user-rc.
+    #  - cloud key (Lester, 2027-01-01): backup path when the desktop is down, over Tailscale through
+    #    the OPNsense subnet router. `restrict` turns everything off, `pty` allows a terminal again.
+    #    The Tailscale policy only lets tag:cloud reach 10.0.5.10:22. The source is the node's
+    #    100.x address, or OPNsense's 10.0.5.1 if the router ever source-NATs it.
+    - name: Install authorized keys for claude (desktop and cloud backup)
+      ansible.builtin.copy:
+        dest: "/home/{{ claude_user }}/.ssh/authorized_keys"
+        owner: "{{ claude_user }}"
+        group: "{{ claude_user }}"
+        mode: "0600"
+        content: |
+          {{ ('from="' ~ claude_key_from ~ '",') if claude_key_from else '' }}no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc {{ lookup('file', claude_pubkey_path) | trim }}
+          {% if claude_cloud_key_enabled | bool %}
+          from="{{ claude_cloud_key_from }}",restrict,pty {{ lookup('file', claude_cloud_pubkey_path) | trim }}
+          {% endif %}
 
     - name: Install the claude-ansible wrapper (root-owned, so claude cannot change it)
       ansible.builtin.copy:
