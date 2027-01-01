@@ -19,3 +19,10 @@ openclaw_networkd_standardize: true
 # if master ever leaves the proxy.
 openclaw_control_notify_zabbix_skip_hosts:
   - k8s-master.home.lan
+
+# Cloud backup path (Lester, 2027-01-01): cockpit is the jump host. Its cloud key line is pinned to
+# the Tailscale range (and OPNsense's address if the subnet router ever source-NATs) and may
+# tunnel; every other host takes the default (from cockpit, no forwarding). Must equal the values
+# in playbooks/users/claude-user.yml, which writes the same file.
+claude_cloud_key_from: "100.64.0.0/10,10.0.5.1"
+claude_cloud_key_options: "restrict,pty,port-forwarding"

@@ -34,7 +34,9 @@
     # environment's variables. Remove the key by setting claude_cloud_key_enabled to false.
     claude_cloud_key_enabled: true
     claude_cloud_pubkey_path: "{{ playbook_dir }}/../../keys/claude_cloud_ed25519.pub"
+    # Same values as host_vars/cockpit.home.lan.yml: the common role writes this file too.
     claude_cloud_key_from: "100.64.0.0/10,10.0.5.1"
+    claude_cloud_key_options: "restrict,pty,port-forwarding"
     # Exactly these supplementary groups (append: false below). Not `ansible`: membership made
     # /opt/ansible (group-writable checkout) writable, so claude could edit a playbook and run it.
     # /opt/ansible is world-readable, so reading needs no group. adm/systemd-journal = log
@@ -115,7 +117,7 @@
         content: |
           {{ ('from="' ~ claude_key_from ~ '",') if claude_key_from else '' }}no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc {{ lookup('file', claude_pubkey_path) | trim }}
           {% if claude_cloud_key_enabled | bool %}
-          from="{{ claude_cloud_key_from }}",restrict,pty,port-forwarding {{ lookup('file', claude_cloud_pubkey_path) | trim }}
+          from="{{ claude_cloud_key_from }}",{{ claude_cloud_key_options }} {{ lookup('file', claude_cloud_pubkey_path) | trim }}
           {% endif %}
 
     - name: Install the claude-ansible wrapper (root-owned, so claude cannot change it)

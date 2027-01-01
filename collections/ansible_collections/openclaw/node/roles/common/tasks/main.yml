@@ -163,13 +163,22 @@
   when: openclaw_manage_claude_user | bool
   tags: privileges
 
-- name: Install authorized key for claude (if key exists)
-  ansible.posix.authorized_key:
-    user: "{{ claude_user }}"
-    state: present
-    key: "{{ lookup('file', claude_pubkey_path) }}"
-    key_options: "{{ claude_ssh_key_options }}"
-    exclusive: true
+# Whole file, two keys (Lester, 2027-01-01): the desktop key (direct login from the workstation VLAN)
+# and the cloud key (only from cockpit, reached by jumping through it). Written as one file so it is
+# idempotent and so the weekly convergence run cannot strip the cloud key the way two `authorized_key`
+# tasks with exclusive: true would. Any other line is removed, as exclusive did before. The per-host
+# claude-user*.yml plays write the same two lines (cockpit's cloud line differs by host_vars).
+- name: Install authorized keys for claude (desktop and cloud via cockpit)
+  ansible.builtin.copy:
+    dest: "/home/{{ claude_user }}/.ssh/authorized_keys"
+    owner: "{{ claude_user }}"
+    group: "{{ claude_user }}"
+    mode: "0600"
+    content: |
+      {{ claude_ssh_key_options }} {{ lookup('file', claude_pubkey_path) | trim }}
+      {% if claude_cloud_key_enabled | bool %}
+      from="{{ claude_cloud_key_from }}",{{ claude_cloud_key_options }} {{ lookup('file', claude_cloud_pubkey_path) | trim }}
+      {% endif %}
   ignore_errors: true
   when: openclaw_manage_claude_user | bool
   tags: privileges

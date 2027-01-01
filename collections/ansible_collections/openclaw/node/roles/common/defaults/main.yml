@@ -38,6 +38,16 @@ claude_key_from: "10.10.5.0/24"
 # These are safe on all hosts; they do not affect ansible playbook execution via sudoers.
 claude_ssh_key_options: "{{ ('from=\"' ~ claude_key_from ~ '\"') if claude_key_from else '' }},no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc"
 
+# Cloud key (Lester, 2027-01-01): a cloud Claude session reaches cockpit over Tailscale and jumps
+# from there (`ssh -J claude@10.0.5.10 claude@<host>`), so every host sees it come from cockpit.
+# Its private half is only in the cloud environment's variables. Override per host in host_vars:
+# cockpit takes the Tailscale range and adds port-forwarding (it is the jump host); desktop turns
+# the key off.
+claude_cloud_key_enabled: true
+claude_cloud_pubkey_path: "{{ playbook_dir }}/../keys/claude_cloud_ed25519.pub"
+claude_cloud_key_from: "10.0.5.10"
+claude_cloud_key_options: "restrict,pty"
+
 # SSH login for the openclaw user (Lester, 2026-12-07: "openclaw should have 1 private key on
 # the openclaw vm that can be used everywhere" and "the same permissions as claude across all
 # hosts"). One key pair: private key ~openclaw/.ssh/id_ed25519 on the gateway VM
