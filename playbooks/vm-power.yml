@@ -1,0 +1,132 @@
+---
+# Start or stop one Proxmox guest (QEMU VM or LXC container) on any hypervisor.
+#
+# Usage (through the cockpit wrapper; every extra var is a plain key=value):
+#   scripts/ansible-on-cockpit.sh playbook playbooks/vm-power.yml \
+#       -e vm_host=pve.home.lan -e vm_vmid=111 -e vm_power_target=start
+#       dry run: shows what the guest is now and what would happen. Changes nothing.
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/vm-power.yml \
+#       -e vm_host=pve.home.lan -e vm_vmid=111 -e vm_power_target=start
+#       starts the guest and waits until Proxmox reports it running.
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/vm-power.yml \
+#       -e vm_host=pve.home.lan -e vm_vmid=111 -e vm_power_target=stop -e vm_stop_go=true
+#       shuts the guest down cleanly (forced off after vm_stop_timeout seconds, default 120).
+#
+# vm_host is a hypervisor in [proxmox_hosts] (pve, pve-ai, pve-router). vm_vmid is the VMID.
+# Stopping always needs -e vm_stop_go=true. Guests whose loss would cut off the people or tools
+# running this (desktop 104 on pve, OPNsense 106 and cockpit 107 on pve-router, plus anything in
+# the hypervisor's proxmox_protected_vmids) additionally need -e confirm_protected_vmids=true.
+# Starting is never blocked. Already in the wanted state is a no-op, not an error.
+#
+# Note for pve: the k8s VMs on it are deliberately kept powered off while pve is unstable.
+
+- name: Start or stop a Proxmox guest
+  hosts: "{{ vm_host | default('') }}"
+  gather_facts: false
+  become: true
+  serial: 1
+  vars:
+    vm_power_target: ''
+    vm_stop_go: false
+    vm_stop_timeout: 120
+    confirm_protected_vmids: false
+    # Guests that carry this tooling or the house network, whatever host_vars says.
+    vm_power_always_protected:
+      pve.home.lan: [104]
+      pve-router.home.lan: [106, 107]
+  tasks:
+    - name: Check the request
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname in groups['proxmox_hosts']
+          - vm_vmid is defined
+          - (vm_vmid | string) is match('^[0-9]+$')
+          - vm_power_target in ['start', 'stop']
+          - vm_stop_timeout | string is match('^[0-9]+$')
+        fail_msg: >-
+          Give -e vm_host=<a hypervisor in proxmox_hosts> -e vm_vmid=<number> and
+          -e vm_power_target=start or stop.
+
+    - name: Work out which guests are protected on this hypervisor
+      ansible.builtin.set_fact:
+        vm_protected: >-
+          {{ (proxmox_protected_vmids | default([]) + (vm_power_always_protected[inventory_hostname] | default([]))) | map('int') | list }}
+
+    - name: Refuse to stop a stop-protected guest unless it was unlocked
+      ansible.builtin.assert:
+        that: (vm_vmid | int) not in vm_protected or (confirm_protected_vmids | bool)
+        fail_msg: >-
+          VMID {{ vm_vmid }} on {{ inventory_hostname }} is protected, because stopping it can cut
+          off the desktop session, Ansible, or the whole house network. Pass
+          -e confirm_protected_vmids=true if you really mean it.
+      when: vm_power_target == 'stop'
+
+    - name: Refuse to stop without the confirmation switch
+      ansible.builtin.assert:
+        that: vm_stop_go | bool
+        fail_msg: Stopping a guest needs -e vm_stop_go=true.
+      when: vm_power_target == 'stop'
+
+    - name: Ask Proxmox about a VM with this ID
+      ansible.builtin.command: qm status {{ vm_vmid | int }}
+      register: vm_qm
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Ask Proxmox about a container with this ID
+      ansible.builtin.command: pct status {{ vm_vmid | int }}
+      register: vm_pct
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: vm_qm.rc != 0
+
+    - name: Decide what the guest is
+      ansible.builtin.set_fact:
+        vm_tool: "{{ 'qm' if vm_qm.rc == 0 else 'pct' }}"
+        vm_now: "{{ ((vm_qm if vm_qm.rc == 0 else vm_pct).stdout | default('')) | regex_replace('^status:\\s*', '') | trim }}"
+        vm_found: "{{ vm_qm.rc == 0 or (vm_pct.rc | default(1)) == 0 }}"
+
+    - name: Fail if there is no such guest
+      ansible.builtin.assert:
+        that: vm_found | bool
+        fail_msg: >-
+          {{ inventory_hostname }} has no VM or container with ID {{ vm_vmid }}.
+          qm said: {{ vm_qm.stderr | default('') }} pct said: {{ vm_pct.stderr | default('') }}
+
+    - name: Show the plan
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'DRY RUN, would' if ansible_check_mode else 'Will' }}
+          {{ vm_power_target }} {{ vm_tool }} guest {{ vm_vmid }} on {{ inventory_hostname }}
+          (now {{ vm_now }}){{ ', nothing to do' if ((vm_power_target == 'start' and vm_now == 'running') or (vm_power_target == 'stop' and vm_now == 'stopped')) else '' }}.
+
+    - name: Start the guest
+      ansible.builtin.command: "{{ vm_tool }} start {{ vm_vmid | int }}"
+      changed_when: true
+      when: vm_power_target == 'start' and vm_now != 'running'
+
+    - name: Shut the guest down, forced off if it ignores the request
+      ansible.builtin.command: "{{ vm_tool }} shutdown {{ vm_vmid | int }} --timeout {{ vm_stop_timeout | int }} --forceStop 1"
+      changed_when: true
+      when: vm_power_target == 'stop' and vm_now != 'stopped'
+
+    - name: Read the state again
+      ansible.builtin.command: "{{ vm_tool }} status {{ vm_vmid | int }}"
+      register: vm_after
+      changed_when: false
+      check_mode: false
+      retries: 12
+      delay: 5
+      until: >-
+        (vm_power_target == 'start' and 'running' in vm_after.stdout)
+        or (vm_power_target == 'stop' and 'stopped' in vm_after.stdout)
+      when: not ansible_check_mode
+
+    - name: Say how it ended
+      ansible.builtin.debug:
+        msg: >-
+          {{ vm_tool }} guest {{ vm_vmid }} on {{ inventory_hostname }} is now {{ vm_after.stdout | trim }}.
+          {{ 'Running only means Proxmox started it, so give the OS time to boot before trusting it.' if vm_power_target == 'start' else '' }}
+      when: not ansible_check_mode

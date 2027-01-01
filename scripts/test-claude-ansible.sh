@@ -34,6 +34,8 @@ check ok   playbook playbooks/site.yml -e k8s_prebackup_label=argocd-10-20-12 -e
 check ok   playbook playbooks/site.yml -e k8s_engine_version=v1.13.1 -e k8s_engine_volume=pvc-a33fecf3-0af3-4b7c-b613-7db2919ef955,pvc-d3bf9031-restored -e k8s_engine_timeout=300 -e k8s_engine_go=true
 check ok   playbook playbooks/site.yml -e openclaw_version=2026.12.3 -e openclaw_approve_confirm=true -e target_host=pve.home.lan
 check ok   playbook playbooks/site.yml -e os_update_hosts=zabbix.home.lan -e confirm_protected_vmids=106,104 -e bootstrap_vmid=120
+check ok   playbook playbooks/site.yml -e vm_host=pve.home.lan -e vm_vmid=111 -e vm_power_target=start
+check ok   playbook playbooks/site.yml -e vm_host=pve.home.lan -e vm_vmid=111 -e vm_power_target=stop -e vm_stop_go=true -e confirm_protected_vmids=true
 check ok   probe versions
 check ok   probe versions 'zabbix.home.lan'
 check ok   inventory --list
