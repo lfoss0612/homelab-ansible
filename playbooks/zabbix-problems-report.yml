@@ -1,0 +1,131 @@
+---
+# Read-only report of the problems Zabbix has open right now, grouped by host and sorted by severity.
+#
+# Usage (nothing is changed; the wrapper's dry run is enough, it only reads):
+#   scripts/ansible-on-cockpit.sh playbook playbooks/zabbix-problems-report.yml
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/zabbix-problems-report.yml
+#
+# It asks the Zabbix API (problem.get, then trigger.get to find the host of each problem) with the same
+# vaulted token every other zabbix-*.yml playbook uses: hostvars['zabbix.home.lan'].zabbix_api_token.
+# No new secret, and the token never reaches the output (no_log on every API call).
+#
+# Hosts in zabbix_problems_expected_down are VMs that are powered off on purpose (pve is unstable, the k8s
+# VMs are kept off). Their problems are listed separately as "expected" so the list that needs action
+# stays short. Change the list in this file when that changes.
+#
+# Acknowledged problems and problems of suppressed hosts (maintenance) are included and marked.
+
+- name: Report the open Zabbix problems
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    zabbix_url: "http://10.0.5.9/zabbix"
+    zabbix_api_token: "{{ hostvars['zabbix.home.lan'].zabbix_api_token }}"
+    zabbix_problems_expected_down:
+      - k8s-master.home.lan
+      - k8s-worker.home.lan
+      - vscode.home.lan
+      - openclaw.home.lan
+    zabbix_problems_severity_names:
+      "0": Not classified
+      "1": Information
+      "2": Warning
+      "3": Average
+      "4": High
+      "5": Disaster
+  tasks:
+    - name: Read the open problems
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: problem.get
+          params:
+            output: [eventid, objectid, name, severity, clock, acknowledged, suppressed]
+            source: 0
+            object: 0
+            recent: false
+            sortfield: eventid
+            sortorder: DESC
+            limit: 1000
+          id: 1
+      register: zbx_problems
+      check_mode: false
+      no_log: true
+      failed_when: zbx_problems.json.error is defined
+
+    - name: Read the hosts of those problems
+      ansible.builtin.uri:
+        url: "{{ zabbix_url }}/api_jsonrpc.php"
+        method: POST
+        body_format: json
+        headers:
+          Authorization: "Bearer {{ zabbix_api_token }}"
+        body:
+          jsonrpc: "2.0"
+          method: trigger.get
+          params:
+            output: [triggerid]
+            selectHosts: [host]
+            triggerids: "{{ zbx_problems.json.result | map(attribute='objectid') | unique | list }}"
+          id: 2
+      register: zbx_triggers
+      check_mode: false
+      no_log: true
+      when: zbx_problems.json.result | length > 0
+      failed_when: zbx_triggers.json.error is defined
+
+    - name: Join problems to hosts
+      ansible.builtin.set_fact:
+        zbx_trigger_rows: "{{ zbx_triggers.json.result if zbx_triggers.json is defined else [] }}"
+
+    - name: Map each trigger to its host
+      ansible.builtin.set_fact:
+        zbx_host_of_trigger: "{{ zbx_host_of_trigger | default({}) | combine({item.triggerid: item.hosts[0].host}) }}"
+      loop: "{{ zbx_trigger_rows }}"
+      loop_control:
+        label: "{{ item.triggerid }}"
+      when: item.hosts | length > 0
+
+    - name: Build the report lines
+      ansible.builtin.set_fact:
+        zbx_lines: >-
+          {{ zbx_lines | default([]) + [{
+               'host': (zbx_host_of_trigger | default({}))[item.objectid] | default('unknown host'),
+               'severity': item.severity | int,
+               'text': zabbix_problems_severity_names[item.severity]
+                       ~ ' | ' ~ ((zbx_host_of_trigger | default({}))[item.objectid] | default('unknown host'))
+                       ~ ' | ' ~ item.name
+                       ~ (' | acknowledged' if item.acknowledged == '1' else '')
+                       ~ (' | suppressed' if item.suppressed == '1' else '')
+                       ~ ' | since ' ~ ('%Y-%m-%d %H:%M' | strftime(item.clock | int)) ~ ' UTC'
+             }] }}
+      loop: "{{ zbx_problems.json.result }}"
+      loop_control:
+        label: "{{ item.eventid }}"
+
+    - name: Show the problems that need a look, most severe first
+      ansible.builtin.debug:
+        msg: >-
+          {{ (zbx_lines | default([]))
+             | rejectattr('host', 'in', zabbix_problems_expected_down)
+             | sort(attribute='severity', reverse=true)
+             | map(attribute='text') | list or ['none'] }}
+
+    - name: Show the problems on hosts that are off on purpose
+      ansible.builtin.debug:
+        msg: >-
+          {{ (zbx_lines | default([]))
+             | selectattr('host', 'in', zabbix_problems_expected_down)
+             | sort(attribute='severity', reverse=true)
+             | map(attribute='text') | list or ['none'] }}
+
+    - name: Total
+      ansible.builtin.debug:
+        msg: "{{ zbx_problems.json.result | length }} open problem(s) in total"
