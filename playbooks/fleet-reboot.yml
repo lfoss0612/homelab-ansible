@@ -40,6 +40,8 @@
 #                      is then cut off by the reboot, so it only schedules the reboot and you run
 #                      -e reboot_verify_only=true from cockpit once it is back.
 #   pbs                refuses while a backup, verify, prune or GC task is running.
+#                      -e reboot_k8s_guests_down=true: the Kubernetes guests are powered off on purpose; checks with
+#                      qm status that they are stopped, then skips the drain and the restore.
 #   any VM            -e reboot_via_hypervisor=true restarts it with `qm reboot`, so pending memory/CPU config applies (a guest reboot keeps the old QEMU).
 #   omv                refuses while NFS clients are connected (-e reboot_ignore_nfs=true to override).
 #   everything else    plain reboot and wait.
@@ -300,8 +302,33 @@
     # goes down with the host, so it needs the same -e reboot_allow_control_plane=true as rebooting
     # k8s-master itself; that is checked up front, before anything is cordoned. With several guests every
     # workload they run lands on the nodes left up (pve: k8s-worker-2 only), so check its memory first.
+    # -e reboot_k8s_guests_down=true: the hypervisor's Kubernetes guests are deliberately powered off (cluster
+    # down on purpose), so there is nothing to drain and nothing to restore. This proves it with `qm status`
+    # on this host and refuses if any of them is running; the drain and the restore are then skipped.
+    - name: Kubernetes guests are powered off, skip the drain
+      when: >-
+        reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and reboot_k8s_guests_down | default(false) | bool
+        and not (reboot_verify_only | default(false) | bool)
+      block:
+        - name: Read the power state of each Kubernetes guest
+          ansible.builtin.command: "qm status {{ hostvars[item].pve_vmid }}"
+          loop: "{{ reboot_pve_k8s_guests }}"
+          register: reboot_k8s_qm
+          changed_when: false
+          check_mode: false
+
+        - name: Every one must be stopped
+          ansible.builtin.assert:
+            that: reboot_k8s_qm.results | rejectattr('stdout', 'search', 'status: stopped') | list | length == 0
+            fail_msg: >-
+              A Kubernetes guest on {{ inventory_hostname }} is not stopped
+              ({{ reboot_k8s_qm.results | map(attribute='stdout') | map('trim') | join(', ') }}).
+              Drop -e reboot_k8s_guests_down=true so it is drained properly.
+
     - name: Kubernetes guests of this hypervisor, drain them first
-      when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and not (reboot_verify_only | default(false) | bool)
+      when: >-
+        reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and not (reboot_verify_only | default(false) | bool)
+        and not (reboot_k8s_guests_down | default(false) | bool)
       block:
         - name: The control plane needs its own go-ahead before anything is drained
           ansible.builtin.assert:
@@ -458,7 +485,7 @@
         # the Longhorn health wait runs only after the LAST node is uncordoned: earlier, a node is still down.
         - name: Kubernetes guests of this hypervisor, bring them back
           # also in a -e reboot_verify_only=true run: that is the second half of a detached reboot (reboot_detach)
-          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0
+          when: reboot_is_pve | bool and reboot_pve_k8s_guests | length > 0 and not (reboot_k8s_guests_down | default(false) | bool)
           ansible.builtin.include_tasks: tasks/fleet-k8s-restore.yml
           vars:
             k8s_node: "{{ reboot_g }}"
