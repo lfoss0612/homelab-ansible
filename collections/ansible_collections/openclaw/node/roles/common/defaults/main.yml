@@ -1,4 +1,10 @@
 ---
+# NOTE: despite the name, this role is also where the `claude` and `openclaw` SSH identities are
+# managed on every node: the accounts, their authorized_keys (claude takes two lines, the desktop
+# key and the cloud key), read-only log groups and sshd AllowGroups handling. The tasks are tagged
+# `privileges` (apply just them with `deploy-openclaw.yml --tags privileges --limit <host>`), and
+# playbooks/users/claude-user*.yml write the same lines for cockpit, zabbix and pbs. Planned: move
+# these into their own role so the name says what it does.
 openclaw_user: openclaw
 openclaw_group: openclaw
 openclaw_version: "latest"

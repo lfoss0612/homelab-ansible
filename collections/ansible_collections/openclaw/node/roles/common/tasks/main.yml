@@ -143,6 +143,10 @@
     shell: /bin/bash
     create_home: true
 
+# --- Claude / openclaw SSH identities (tag: privileges) ---------------------------------------
+# The next tasks create the `claude` account on every node, install its two keys, and give it the
+# read-only log groups; the openclaw login and the sshd AllowGroups handling follow. See the
+# note at the top of defaults/main.yml.
 - name: Create claude user (Claude Code automation identity)
   ansible.builtin.user:
     name: "{{ claude_user }}"
