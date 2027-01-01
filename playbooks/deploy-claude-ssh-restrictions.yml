@@ -37,6 +37,12 @@
     claude_ssh_restricted_users:
       - claude
       - openclaw
+    # Only cockpit is the jump host; zabbix keeps no forwarding for claude.
+    claude_jump_host: "{{ inventory_hostname == 'cockpit.home.lan' }}"
+    # ip:22 of every SSH-reachable inventory host except this one.
+    claude_jump_targets: >-
+      {{ groups['all'] | difference(groups['api_managed'] | default([])) | difference([inventory_hostname])
+         | map('extract', hostvars, 'ansible_host') | select('defined') | map('regex_replace', '$', ':22') | unique | sort | list }}
 
   tasks:
     - name: Render claude/openclaw sshd restrictions drop-in
@@ -64,7 +70,16 @@
               KbdInteractiveAuthentication no
               X11Forwarding no
               AllowAgentForwarding no
+          {% if user == 'claude' and claude_jump_host | bool %}
+              # Jump host (Lester, 2027-01-01): a session reaches the other hosts' claude accounts
+              # through this one (ssh -J). Only outgoing TCP to port 22 of the inventory hosts
+              # below is allowed, and per key it still needs the `port-forwarding` option: the
+              # desktop key carries no-port-forwarding and stays unable to tunnel.
+              AllowTcpForwarding local
+              PermitOpen {{ claude_jump_targets | join(' ') }}
+          {% else %}
               AllowTcpForwarding no
+          {% endif %}
 
           {% endfor %}
       notify:

@@ -22,3 +22,7 @@ openclaw_resolved_standardize: true
 # The one exception to the fleet's UTC timezone (group_vars/all.yml): desktop is Lester's
 # interactive workstation and stays on his local time (decided 2026-12-09).
 fleet_timezone: America/New_York
+
+# No cloud-path login on the workstation: its claude is the Remote Control identity, and the desktop
+# is where the direct path starts, not a host to reach through cockpit (Lester, 2027-01-01).
+claude_cloud_key_enabled: false

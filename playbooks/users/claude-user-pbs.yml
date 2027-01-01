@@ -55,13 +55,17 @@
         group: "{{ claude_user }}"
         mode: "0700"
 
-    - name: Install authorized key for claude
-      ansible.posix.authorized_key:
-        user: "{{ claude_user }}"
-        state: present
-        key: "{{ lookup('file', claude_pubkey_path) }}"
-        key_options: "{{ ('from=\"' ~ claude_key_from ~ '\"') if claude_key_from else '' }},no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc"
-        exclusive: true
+    # Whole file, both keys (desktop path and cloud-through-cockpit path, Lester 2027-01-01),
+    # so the two stay idempotent; any other line is removed, as exclusive: true did before.
+    - name: Install authorized keys for claude (desktop and cloud via cockpit)
+      ansible.builtin.copy:
+        dest: "/home/{{ claude_user }}/.ssh/authorized_keys"
+        owner: "{{ claude_user }}"
+        group: "{{ claude_user }}"
+        mode: "0600"
+        content: |
+          {{ ('from="' ~ claude_key_from ~ '",') if claude_key_from else '' }}no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc {{ lookup('file', claude_pubkey_path) | trim }}
+          from="10.0.5.10",restrict,pty {{ lookup('file', playbook_dir ~ '/../../keys/claude_cloud_ed25519.pub') | trim }}
 
     - name: Make backup directories readable by claude
       ansible.builtin.file:

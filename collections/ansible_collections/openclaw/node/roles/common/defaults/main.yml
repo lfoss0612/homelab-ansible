@@ -1,4 +1,10 @@
 ---
+# NOTE: despite the name, this role is also where the `claude` and `openclaw` SSH identities are
+# managed on every node: the accounts, their authorized_keys (claude takes two lines, the desktop
+# key and the cloud key), read-only log groups and sshd AllowGroups handling. The tasks are tagged
+# `privileges` (apply just them with `deploy-openclaw.yml --tags privileges --limit <host>`), and
+# playbooks/users/claude-user*.yml write the same lines for cockpit, zabbix and pbs. Planned: move
+# these into their own role so the name says what it does.
 openclaw_user: openclaw
 openclaw_group: openclaw
 openclaw_version: "latest"
@@ -37,6 +43,16 @@ claude_key_from: "10.10.5.0/24"
 # no-user-rc = disable ~/.ssh/rc execution (prevents shell initialization exploits)
 # These are safe on all hosts; they do not affect ansible playbook execution via sudoers.
 claude_ssh_key_options: "{{ ('from=\"' ~ claude_key_from ~ '\"') if claude_key_from else '' }},no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc"
+
+# Cloud key (Lester, 2027-01-01): a cloud Claude session reaches cockpit over Tailscale and jumps
+# from there (`ssh -J claude@10.0.5.10 claude@<host>`), so every host sees it come from cockpit.
+# Its private half is only in the cloud environment's variables. Override per host in host_vars:
+# cockpit takes the Tailscale range and adds port-forwarding (it is the jump host); desktop turns
+# the key off.
+claude_cloud_key_enabled: true
+claude_cloud_pubkey_path: "{{ playbook_dir }}/../keys/claude_cloud_ed25519.pub"
+claude_cloud_key_from: "10.0.5.10"
+claude_cloud_key_options: "restrict,pty"
 
 # SSH login for the openclaw user (Lester, 2026-12-07: "openclaw should have 1 private key on
 # the openclaw vm that can be used everywhere" and "the same permissions as claude across all
