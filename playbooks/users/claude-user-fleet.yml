@@ -1,0 +1,65 @@
+---
+# Read-only `claude` login on every SSH-managed host, reachable only by jumping through cockpit.
+#
+# Lester, 2027-01-01: the claude user should get an SSH session on all hosts for read-only
+# commands; Ansible stays for changes. A cloud (or desktop) session runs
+#   ssh -J claude@10.0.5.10 claude@<host>
+# and the host sees the connection come from cockpit (10.0.5.10). The cloud key
+# (keys/claude_cloud_ed25519.pub) is the only key this play installs, and it is limited to
+# cockpit's address, so no other machine can use it here. No sudo, no ansible group, no root.
+# Read plane: adm + systemd-journal (logs), like the common role gives claude and openclaw.
+#
+# Not touched: cockpit (claude-user.yml), zabbix and pbs (their own plays, which keep the desktop
+# key), desktop (its claude is the Remote Control identity), api_managed appliances.
+# Existing keys on a host are kept (non-exclusive); only this key line is added or updated.
+#
+# Usage: --check --diff first, then apply; limit with -e claude_fleet_hosts=<host> (wrapper allow-list).
+# Revoke: set claude_fleet_enabled=false and run again, or
+#   sudo sed -i '/claude-cloud/d' /home/claude/.ssh/authorized_keys
+
+- name: Read-only claude login across the fleet (jump through cockpit)
+  hosts: "{{ claude_fleet_hosts | default('all:!api_managed:!cockpit.home.lan:!desktop.home.lan:!zabbix.home.lan:!pbs.home.lan') }}"
+  become: true
+  remote_user: ansible
+  gather_facts: false
+
+  vars:
+    claude_user: claude
+    claude_fleet_enabled: true
+    claude_fleet_pubkey_path: "{{ playbook_dir }}/../../keys/claude_cloud_ed25519.pub"
+    claude_fleet_from: "10.0.5.10"
+    claude_fleet_groups: [adm, systemd-journal]
+
+  tasks:
+    - name: Ensure claude exists with only the log-reading groups (append, never removes)
+      ansible.builtin.user:
+        name: "{{ claude_user }}"
+        shell: /bin/bash
+        create_home: true
+        groups: "{{ claude_fleet_groups }}"
+        append: true
+        comment: "Claude Code read-only identity"
+      when: claude_fleet_enabled | bool
+
+    - name: Lock the password (key-only login)
+      ansible.builtin.user:
+        name: "{{ claude_user }}"
+        password_lock: true
+      when: claude_fleet_enabled | bool
+
+    - name: Ensure .ssh directory exists
+      ansible.builtin.file:
+        path: "/home/{{ claude_user }}/.ssh"
+        state: directory
+        owner: "{{ claude_user }}"
+        group: "{{ claude_user }}"
+        mode: "0700"
+      when: claude_fleet_enabled | bool
+
+    - name: Trust the cloud key, only from cockpit
+      ansible.posix.authorized_key:
+        user: "{{ claude_user }}"
+        state: "{{ 'present' if claude_fleet_enabled | bool else 'absent' }}"
+        key: "{{ lookup('file', claude_fleet_pubkey_path) }}"
+        key_options: 'from="{{ claude_fleet_from }}",restrict,pty'
+        exclusive: false

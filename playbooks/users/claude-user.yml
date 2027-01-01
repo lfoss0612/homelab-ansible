@@ -101,7 +101,9 @@
     # other line in the file is removed.
     #  - desktop key: from=workstation VLAN, plus no-port-forwarding/X11/agent/user-rc.
     #  - cloud key (Lester, 2027-01-01): backup path when the desktop is down, over Tailscale through
-    #    the OPNsense subnet router. `restrict` turns everything off, `pty` allows a terminal again.
+    #    the OPNsense subnet router. `restrict` turns everything off, `pty` allows a terminal again, and `port-forwarding` lets it
+    #    jump to the other hosts' claude accounts (sshd limits that to port 22 of inventory hosts,
+    #    see deploy-claude-ssh-restrictions.yml).
     #    The Tailscale policy only lets tag:cloud reach 10.0.5.10:22. The source is the node's
     #    100.x address, or OPNsense's 10.0.5.1 if the router ever source-NATs it.
     - name: Install authorized keys for claude (desktop and cloud backup)
@@ -113,7 +115,7 @@
         content: |
           {{ ('from="' ~ claude_key_from ~ '",') if claude_key_from else '' }}no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc {{ lookup('file', claude_pubkey_path) | trim }}
           {% if claude_cloud_key_enabled | bool %}
-          from="{{ claude_cloud_key_from }}",restrict,pty {{ lookup('file', claude_cloud_pubkey_path) | trim }}
+          from="{{ claude_cloud_key_from }}",restrict,pty,port-forwarding {{ lookup('file', claude_cloud_pubkey_path) | trim }}
           {% endif %}
 
     - name: Install the claude-ansible wrapper (root-owned, so claude cannot change it)
