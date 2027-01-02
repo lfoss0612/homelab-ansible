@@ -1,0 +1,128 @@
+---
+# Turn off pve's deeper CPU idle states (C2 and C3) from Linux: a test for the recurring NVMe drops
+# that hang the host (homelab-vault, 2026-12 onwards). It stands in for BIOS "Global C-state
+# Control" while nobody can reach the machine. It does not set BIOS "Power Supply Idle Control",
+# and it is a test, not a confirmed fix. pve uses more power and runs warmer with it on.
+#
+# Takes effect immediately, no reboot. The sysfs switches reset at every boot, so a systemd unit
+# sets them again early in each boot, before the guests start: it survives power-cycles.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-cpu-idle-states.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-cpu-idle-states.yml
+# Undo (also immediate): add -e rollback=true
+
+- name: Disable pve's deep CPU idle states
+  hosts: pve.home.lan
+  become: true
+  vars:
+    pve_idle_script: /usr/local/sbin/pve-cpu-idle
+    pve_idle_unit: pve-cpu-idle-off.service
+    pve_idle_remove: "{{ rollback | default(false) | bool }}"
+
+  tasks:
+    - name: Install the script and unit
+      when: not pve_idle_remove | bool
+      block:
+        - name: Install the idle-state script
+          ansible.builtin.copy:
+            dest: "{{ pve_idle_script }}"
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/bin/sh
+              # Managed by homelab-ansible playbooks/pve-cpu-idle-states.yml
+              # Usage: pve-cpu-idle disable|enable   (C2 and C3 on every CPU)
+              case "$1" in
+                disable) value=1 ;;
+                enable) value=0 ;;
+                *) echo "usage: $0 disable|enable" >&2; exit 2 ;;
+              esac
+              found=0
+              for state in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*; do
+                case "$(cat "$state/name")" in
+                  C2|C3) echo "$value" > "$state/disable" || exit 1; found=$((found + 1)) ;;
+                esac
+              done
+              [ "$found" -gt 0 ] || { echo "no C2/C3 idle states found" >&2; exit 1; }
+              echo "$1: $found idle-state switches set"
+
+        - name: Install the boot unit
+          ansible.builtin.copy:
+            dest: "/etc/systemd/system/{{ pve_idle_unit }}"
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              # Managed by homelab-ansible playbooks/pve-cpu-idle-states.yml
+              [Unit]
+              Description=Disable CPU idle states C2 and C3 (pve NVMe drop test)
+              Before=pve-guests.service
+
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              ExecStart={{ pve_idle_script }} disable
+              ExecStop={{ pve_idle_script }} enable
+
+              [Install]
+              WantedBy=multi-user.target
+          register: pve_idle_unit_file
+
+        - name: Enable the unit and apply it now
+          ansible.builtin.systemd_service:
+            name: "{{ pve_idle_unit }}"
+            enabled: true
+            state: "{{ 'restarted' if pve_idle_unit_file is changed else 'started' }}"
+            daemon_reload: true
+          when: not ansible_check_mode
+
+    - name: Remove the unit and script
+      when: pve_idle_remove | bool
+      block:
+        - name: Check whether the unit is installed
+          ansible.builtin.stat:
+            path: "/etc/systemd/system/{{ pve_idle_unit }}"
+          register: pve_idle_installed
+
+        - name: Stop the unit (re-enables the idle states) and disable it
+          ansible.builtin.systemd_service:
+            name: "{{ pve_idle_unit }}"
+            enabled: false
+            state: stopped
+          when: pve_idle_installed.stat.exists and not ansible_check_mode
+
+        - name: Delete the files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "/etc/systemd/system/{{ pve_idle_unit }}"
+            - "{{ pve_idle_script }}"
+
+        - name: Reload systemd
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+    - name: Read the idle-state switches
+      ansible.builtin.shell: |
+        for s in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*; do
+          echo "$(cat "$s/name") $(cat "$s/disable")"
+        done | sort | uniq -c
+      register: pve_idle_now
+      changed_when: false
+      check_mode: false
+
+    - name: Report state (count, name, disabled)
+      ansible.builtin.debug:
+        var: pve_idle_now.stdout_lines
+
+    - name: Check the switches match what was asked
+      ansible.builtin.assert:
+        that: >-
+          pve_idle_now.stdout_lines
+          | select('search', 'C[23] ' ~ ('1' if pve_idle_remove | bool else '0') ~ '$')
+          | list | length == 0
+        fail_msg: "C2/C3 are not in the requested state on {{ inventory_hostname }}."
+      when: not ansible_check_mode
