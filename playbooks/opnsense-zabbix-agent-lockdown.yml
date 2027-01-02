@@ -23,8 +23,11 @@
 # Apply when someone is home: remote access runs through OPNsense (this does not restart it, but it is
 # the rule for every OPNsense change). Verify afterwards from the zabbix host, WITHOUT system.run:
 #   zabbix_get -s 10.0.5.1 -k agent.ping      # still 1
-#   zabbix_get -s 10.0.5.1 -k 'vfs.file.regexp[/usr/local/etc/zabbix_agentd.conf,"^AllowKey=.*",,,,\0]'
-#                                             # no longer prints AllowKey=system.run[*]
+#   zabbix_get -s 10.0.5.1 -k 'vfs.file.regexp[/usr/local/etc/zabbix_agentd.conf,"^(Allow|Deny)Key=.*",,,,\0]'
+#                                             # prints DenyKey=system.run[*] (was AllowKey=system.run[*])
+# Checked against the plugin source (opnsense/plugins, net-mgmt/zabbix-agent): model mount
+# //OPNsense/ZabbixAgent, settings.features.enableRemoteCommands (template renders DenyKey=system.run[*]
+# when it is not 1), ACL "Services: Zabbix Agent" (api/zabbixagent/*), service controller reconfigure.
 # Rollback: set "Enable remote commands" back in the GUI (or change the default below in a PR).
 
 - name: Disable remote commands on the OPNsense Zabbix agent
