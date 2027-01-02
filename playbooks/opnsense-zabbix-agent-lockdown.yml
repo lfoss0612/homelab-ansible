@@ -1,0 +1,142 @@
+---
+# Turn off remote commands (system.run) on OPNsense's Zabbix agent.
+#
+# Why: the agent on OPNsense (10.0.5.1:10050) is configured with AllowKey=system.run[*], so anyone who
+# can reach the Zabbix server (its only allowed peer, Server=10.0.5.9) can run a shell on the router.
+# The agent runs as user `zabbix` (not root) and LogRemoteCommands=0, so nothing records what ran.
+# Normal monitoring (CPU, memory, interfaces, the HTTP-agent items) does not use system.run.
+#
+# It flips ONE setting in the os-zabbix-agent plugin (Services > Zabbix Agent > Features, "Enable
+# remote commands") and reconfigures the agent service. Nothing else changes: no firewall, VPN, DNS
+# or routing object is touched, and the agent restart only interrupts Zabbix polling for a few seconds.
+#
+# GATES (report-then-skip, like playbooks/opnsense-unbound.yml):
+#   -e confirm_opnsense_write=true      required for every real run
+# Run playbooks/zabbix-system-run-usage.yml FIRST and resolve anything it lists for opnsense.home.lan.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/opnsense-zabbix-agent-lockdown.yml
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/opnsense-zabbix-agent-lockdown.yml -e confirm_opnsense_write=true
+#
+# The `ansible-writer` API user needs the extra privilege "Services: Zabbix Agent" (GUI: System >
+# Access > Users). Until it has it, the first task fails with HTTP 403 and nothing is changed.
+# Apply when someone is home: remote access runs through OPNsense (this does not restart it, but it is
+# the rule for every OPNsense change). Verify afterwards from the zabbix host, WITHOUT system.run:
+#   zabbix_get -s 10.0.5.1 -k agent.ping      # still 1
+#   zabbix_get -s 10.0.5.1 -k 'vfs.file.regexp[/usr/local/etc/zabbix_agentd.conf,"^AllowKey=.*",,,,\0]'
+#                                             # no longer prints AllowKey=system.run[*]
+# Rollback: set "Enable remote commands" back in the GUI (or change the default below in a PR).
+
+- name: Disable remote commands on the OPNsense Zabbix agent
+  hosts: network_appliances
+  become: false
+  gather_facts: false
+  vars:
+    # 0 = off (the goal), 1 = on. Rollback is the GUI or a PR: the wrapper refuses extra vars named *command*.
+    opnsense_zabbix_remote_commands: "0"
+    opnsense_auth_common: &auth
+      url_username: "{{ opnsense_api_key }}"
+      url_password: "{{ opnsense_api_secret }}"
+      force_basic_auth: true
+      validate_certs: true
+      ca_path: "{{ opnsense_api_ca_file }}"
+  tasks:
+    - name: Assert API credentials are present
+      ansible.builtin.assert:
+        that:
+          - opnsense_api_key | default('') | length > 0
+          - opnsense_api_secret | default('') | length > 0
+        fail_msg: opnsense_api_key/opnsense_api_secret are empty; see group_vars/network_appliances.yml.
+        quiet: true
+
+    - name: Read the Zabbix agent settings
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/zabbixagent/settings/get"
+        method: GET
+        <<: *auth
+        status_code: [200]
+        timeout: 60
+      register: za_before
+      check_mode: false
+      no_log: true
+
+    - name: Assert the setting exists where this playbook expects it
+      ansible.builtin.assert:
+        that:
+          - za_before.json.zabbixagent.settings.features.enableRemoteCommands is defined
+        fail_msg: >-
+          The plugin's settings have no zabbixagent.settings.features.enableRemoteCommands. The plugin
+          version may differ from what this playbook was written for; nothing was changed. Use the GUI
+          (Services > Zabbix Agent > Settings > Features) and fix this playbook.
+        quiet: true
+
+    - name: Report the current state
+      ansible.builtin.debug:
+        msg: >-
+          enableRemoteCommands is currently
+          {{ za_before.json.zabbixagent.settings.features.enableRemoteCommands }},
+          wanted {{ opnsense_zabbix_remote_commands }}.
+
+    - name: Decide whether a change is needed and allowed
+      ansible.builtin.set_fact:
+        za_drift: "{{ za_before.json.zabbixagent.settings.features.enableRemoteCommands | string != opnsense_zabbix_remote_commands }}"
+        za_write_ok: "{{ (confirm_opnsense_write | default(false) | bool) and not ansible_check_mode }}"
+
+    - name: Explain a closed gate
+      ansible.builtin.debug:
+        msg: "Not writing: pass -e confirm_opnsense_write=true and run without --check (drift={{ za_drift }})."
+      when: za_drift | bool and not (za_write_ok | bool)
+
+    - name: Back up the OPNsense config first
+      ansible.builtin.include_tasks: tasks/opnsense-backup-config.yml
+      when: za_drift | bool and za_write_ok | bool
+
+    - name: Write the setting
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/zabbixagent/settings/set"
+        method: POST
+        <<: *auth
+        body_format: json
+        body:
+          zabbixagent:
+            settings:
+              features:
+                enableRemoteCommands: "{{ opnsense_zabbix_remote_commands }}"
+        status_code: [200]
+        timeout: 60
+      register: za_set
+      no_log: true
+      changed_when: za_set.json.result | default('') == 'saved'
+      failed_when: za_set.json.result | default('') != 'saved'
+      when:
+        - za_drift | bool
+        - za_write_ok | bool
+        - opnsense_backup_ok | default(false) | bool
+
+    - name: Reconfigure the agent service
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/zabbixagent/service/reconfigure"
+        method: POST
+        <<: *auth
+        status_code: [200]
+        timeout: 120
+      no_log: true
+      when: za_set is changed
+
+    - name: Read the settings back
+      ansible.builtin.uri:
+        url: "{{ opnsense_api_base }}/zabbixagent/settings/get"
+        method: GET
+        <<: *auth
+        status_code: [200]
+        timeout: 60
+      register: za_after
+      no_log: true
+      when: za_set is changed
+
+    - name: Assert it took
+      ansible.builtin.assert:
+        that:
+          - za_after.json.zabbixagent.settings.features.enableRemoteCommands | string == opnsense_zabbix_remote_commands
+        quiet: true
+      when: za_set is changed
