@@ -1,0 +1,62 @@
+---
+# Back up pve guests to PBS now, one at a time, outside the scheduled jobs (which are missed
+# whenever pve is down or hung at 07:00).
+#
+# Snapshot-mode vzdump: running guests stay up, powered-off guests are backed up too. Bandwidth is
+# limited to keep the disk load gentle. A failed guest does not stop the others; the run fails at
+# the end if any failed. Backups only add to PBS; nothing is pruned or removed here.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-backup-guests.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-backup-guests.yml
+#   ... -e backup_vmids=104,111     # only these, in this order
+
+- name: Back up pve guests to PBS
+  hosts: pve.home.lan
+  become: true
+  gather_facts: false
+  vars:
+    # Order = what would hurt most to lose first. 103/105 are the k8s VMs.
+    backup_vmids: "104,111,112,109,102,103,105"
+    backup_storage: pbs_pve
+    backup_bwlimit_kib: 51200   # 50 MiB/s
+
+  tasks:
+    - name: Check the guest list
+      ansible.builtin.assert:
+        that: backup_vmids | string is match('^[0-9]+(,[0-9]+)*$')
+        fail_msg: "backup_vmids must be VMIDs separated by commas."
+
+    - name: Read the backup storage state
+      ansible.builtin.command:
+        argv: [pvesm, status, --storage, "{{ backup_storage }}"]
+      register: backup_storage_state
+      changed_when: false
+      check_mode: false
+
+    - name: Report storage and guests
+      ansible.builtin.debug:
+        msg: "{{ backup_storage_state.stdout_lines + [('DRY RUN: would back up ' if ansible_check_mode else 'Backing up ') ~ backup_vmids | string] }}"
+
+    - name: Stop unless the storage is active
+      ansible.builtin.assert:
+        that: "' active ' in backup_storage_state.stdout"
+        fail_msg: "{{ backup_storage }} is not active."
+
+    - name: Back up each guest
+      ansible.builtin.command:
+        argv:
+          - vzdump
+          - "{{ item }}"
+          - --mode
+          - snapshot
+          - --storage
+          - "{{ backup_storage }}"
+          - --bwlimit
+          - "{{ backup_bwlimit_kib }}"
+          - --notes-template
+          - "manual {% raw %}{{guestname}}{% endraw %}"
+      loop: "{{ (backup_vmids | string).split(',') }}"
+      changed_when: true
+      async: 10800
+      poll: 30
