@@ -92,11 +92,15 @@
     - name: Read back the service and the pool states
       ansible.builtin.shell: |
         set -u
-        sleep 3
         systemctl is-active pve-pool-hang-watch.service
         journalctl -k -b --no-pager -o cat | grep 'pve-pool-hang-watch:' | tail -2
       args: {executable: /bin/bash}
       register: watch_state
+      # The armed line can take a few seconds to reach the journal.
+      until: "'armed' in watch_state.stdout"
+      retries: 10
+      delay: 3
+      failed_when: false
       changed_when: false
       when: not ansible_check_mode
 
