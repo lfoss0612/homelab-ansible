@@ -1,0 +1,109 @@
+---
+# Power pve off when a ZFS pool suspends, instead of leaving it hung until someone is there.
+#
+# Why: both NVMe drives in pve drop at once, the pools suspend and the host hangs. The hung-task
+# panic and the TCO hardware watchdog set up by pve-hang-recovery.yml have not recovered it.
+# scripts/pve-pool-hang-watch.py watches the pool state from memory and forces the power off
+# through sysrq, with an immediate reboot 60 s later if the host is still up. This does not fix
+# the cause. A powered-off pve needs Wake-on-LAN or the power button.
+#
+# Usage:
+#   scripts/ansible-on-cockpit.sh playbook playbooks/pve-pool-hang-watch.yml            # dry run
+#   scripts/ansible-on-cockpit.sh playbook --apply playbooks/pve-pool-hang-watch.yml
+#   ... -e rollback=true     # stop and remove it
+
+- name: Watch pve's pools and force a power-off when one suspends
+  hosts: pve.home.lan
+  become: true
+  gather_facts: false
+  vars:
+    hang_watch_action: poweroff   # or reboot
+    hang_watch_pools: [rpool, vm_pool]
+
+  tasks:
+    - name: Remove the watcher
+      when: rollback | default(false) | bool
+      block:
+        - name: Stop and disable the service
+          ansible.builtin.systemd_service:
+            name: pve-pool-hang-watch.service
+            enabled: false
+            state: stopped
+          when: not ansible_check_mode
+
+        - name: Remove its files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/systemd/system/pve-pool-hang-watch.service
+            - /usr/local/sbin/pve-pool-hang-watch
+
+        - name: Reload systemd
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+        - name: Done
+          ansible.builtin.meta: end_play
+
+    - name: Deploy the watcher
+      ansible.builtin.copy:
+        src: ../scripts/pve-pool-hang-watch.py
+        dest: /usr/local/sbin/pve-pool-hang-watch
+        owner: root
+        group: root
+        mode: "0755"
+      register: watch_script
+
+    - name: Deploy its unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pve-pool-hang-watch.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by homelab-ansible playbooks/pve-pool-hang-watch.yml
+          [Unit]
+          Description=Force {{ hang_watch_action }} when a ZFS pool suspends
+          After=zfs.target
+          Before=pve-guests.service
+
+          [Service]
+          ExecStart=/usr/local/sbin/pve-pool-hang-watch --action {{ hang_watch_action }} {{ hang_watch_pools | join(' ') }}
+          Restart=always
+          RestartSec=5
+          OOMScoreAdjust=-1000
+          LimitMEMLOCK=infinity
+
+          [Install]
+          WantedBy=multi-user.target
+      register: watch_unit
+
+    - name: Enable and start it
+      ansible.builtin.systemd_service:
+        name: pve-pool-hang-watch.service
+        enabled: true
+        daemon_reload: true
+        state: "{{ 'restarted' if (watch_script.changed or watch_unit.changed) else 'started' }}"
+      when: not ansible_check_mode
+
+    - name: Read back the service and the pool states
+      ansible.builtin.shell: |
+        set -u
+        sleep 3
+        systemctl is-active pve-pool-hang-watch.service
+        journalctl -k -b --no-pager -o cat | grep 'pve-pool-hang-watch:' | tail -2
+      args: {executable: /bin/bash}
+      register: watch_state
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Confirm it is armed and sees both pools
+      ansible.builtin.assert:
+        that:
+          - watch_state.stdout_lines[0] == 'active'
+          - "'armed' in watch_state.stdout"
+          - "'None' not in watch_state.stdout"
+        success_msg: "{{ watch_state.stdout_lines }}"
+        fail_msg: "{{ watch_state.stdout_lines }}"
+      when: not ansible_check_mode
