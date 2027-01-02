@@ -2,7 +2,9 @@
 # Power pve off when a ZFS pool suspends, instead of leaving it hung until someone is there.
 #
 # Why: both NVMe drives in pve drop at once, the pools suspend and the host hangs. The hung-task
-# panic and the TCO hardware watchdog set up by pve-hang-recovery.yml have not recovered it.
+# panic and the TCO hardware watchdog set up by pve-hang-recovery.yml have not recovered it: the
+# crash dumps in pve's pstore show the panic fires, but the host never comes back. Where the
+# restart gets stuck is not known, so this asks for a power-off, which also cuts the drives' power.
 # scripts/pve-pool-hang-watch.py watches the pool state from memory and forces the power off
 # through sysrq, with an immediate reboot 60 s later if the host is still up. This does not fix
 # the cause. A powered-off pve needs Wake-on-LAN or the power button.
